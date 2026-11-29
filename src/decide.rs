@@ -336,8 +336,9 @@ pub fn classify_media(
             })
         }
         _ => Err(format!(
-            "`attach` on `decide` takes images (png, jpeg, gif, webp) and audio (wav, mp3), \
-             and `{path}` is neither. Put text in `state`, or convert the file first."
+            "`decide` takes attached images (png, jpeg, gif, webp) and audio (wav, mp3), and \
+             `{path}` is neither (an empty file lands here too). Put text in the state, or \
+             convert the file first."
         )),
     }
 }
@@ -658,7 +659,7 @@ fn kind_of(a: &Answer) -> &'static str {
 pub enum DecideError {
     #[error("no questions: send at least one question under `questions`, as an object from question id to {{type, instructions, criteria}}")]
     NoQuestions,
-    #[error("this cast's decision model reads text only, so `attach` images and audio are refused: use a cast whose `decision` slot is on a `gemini` backend (`gemini-decision-1`), or describe the file in `state`")]
+    #[error("this cast's decision model reads text only, so it cannot take attached images or audio. Name a cast whose `decision` slot is on a `gemini` backend, or describe the file in the state")]
     MediaUnsupported,
     #[error("question {id:?} is invalid: {why}")]
     InvalidQuestion { id: String, why: String },
@@ -693,7 +694,7 @@ impl DecideError {
             Self::NoQuestions | Self::InvalidQuestion { .. } => {
                 "Fix the question and send it again."
             }
-            Self::MediaUnsupported => "Name a Gemini decision cast with `cast`, or drop `attach`.",
+            Self::MediaUnsupported => "Name a Gemini decision cast, or send the state without files.",
         }
     }
 }
@@ -1188,9 +1189,27 @@ mod tests {
     }
 
     #[test]
+    fn classify_media_knows_jpeg_gif_and_webp_and_caps_images() {
+        let jpeg = classify_media("a", &[0xFF, 0xD8, 0xFF, 0xE0, 1], None).unwrap();
+        assert_eq!((jpeg.kind, jpeg.mime.as_str()), (MediaKind::Image, "image/jpeg"));
+        let gif = classify_media("a", b"GIF89a\x01\x00", None).unwrap();
+        assert_eq!(gif.mime, "image/gif");
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
+        webp.extend_from_slice(&[0u8; 8]);
+        let webp = classify_media("a.wav", &webp, None).unwrap();
+        assert_eq!((webp.kind, webp.mime.as_str()), (MediaKind::Image, "image/webp"));
+        let mut big = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        big.resize(crate::attach::DEFAULT_MAX_IMAGE_BYTES + 1, 0);
+        let err = classify_media("big.png", &big, None).unwrap_err();
+        assert!(err.contains("image cap") && err.contains("smaller image"), "{err}");
+        let empty = classify_media("empty.bin", &[], None).unwrap_err();
+        assert!(empty.contains("empty file"), "{empty}");
+    }
+
+    #[test]
     fn classify_media_refuses_text_and_oversize_audio() {
         let text = classify_media("note.txt", b"hello", None).unwrap_err();
-        assert!(text.contains("`state`") && text.contains("note.txt"), "{text}");
+        assert!(text.contains("the state") && text.contains("note.txt"), "{text}");
         let big = classify_media("big.wav", &wav_bytes(MAX_AUDIO_BYTES), None).unwrap_err();
         assert!(big.contains("audio cap") && big.contains("mp3"), "{big}");
     }

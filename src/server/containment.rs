@@ -241,14 +241,28 @@ impl super::Resolver {
     /// they hold. Returns each file's bytes beside the path the caller typed. Every check
     /// of [`resolve_attachments`](Self::resolve_attachments) applies (count, containment,
     /// regular file, cumulative budget); `max_file_bytes` is the per-file ceiling, checked
-    /// from metadata before a byte is read and again as a read cap against a swap.
-    pub async fn read_contained(
+    /// from metadata before a byte is read, and again on the bytes read, so a file that
+    /// grows between the stat and the read is refused rather than truncated.
+    ///
+    /// **The read goes through the read-only kaish VFS**, rooted at the file's containing
+    /// tree, so a path swapped for an out-of-tree symlink after the check is refused at the
+    /// mount (see [`resolve_attachments`](Self::resolve_attachments)).
+    pub(crate) async fn read_contained(
         &self,
         paths: &[String],
         max_file_bytes: usize,
     ) -> Result<Vec<(String, Vec<u8>)>, McpError> {
         use crate::attach::{check_attachment_bounds, DEFAULT_MAX_ATTACHMENTS, DEFAULT_MAX_TOTAL_BYTES};
         let read_ceiling = max_file_bytes;
+        // Fail fast on count *before* canonicalizing the whole list (a stray glob could
+        // name thousands).
+        check_attachment_bounds(
+            paths.len(),
+            0,
+            DEFAULT_MAX_ATTACHMENTS,
+            DEFAULT_MAX_TOTAL_BYTES,
+        )
+        .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))?;
         // One read-only worker per distinct containing tree, reused across attachments
         // under it (a worker owns a thread + kernel build, so we don't want one per file).
         let mut workers: std::collections::HashMap<PathBuf, KaishWorker> =
@@ -259,7 +273,11 @@ impl super::Resolver {
             let raw = std::path::PathBuf::from(p);
             let canon = std::fs::canonicalize(&raw).map_err(|e| {
                 McpError::invalid_params(
-                    format!("attachment {} could not be resolved: {e}", raw.display()),
+                    format!(
+                        "attachment {} could not be resolved: {e}. Paths are relative to \
+                         kaibo's launch directory unless absolute; check the spelling.",
+                        raw.display()
+                    ),
                     None,
                 )
             })?;
@@ -273,7 +291,10 @@ impl super::Resolver {
             })?;
             if !meta.is_file() {
                 return Err(McpError::invalid_params(
-                    format!("attachment {} is not a regular file", canon.display()),
+                    format!(
+                        "attachment {} is not a regular file. Name the file itself.",
+                        canon.display()
+                    ),
                     None,
                 ));
             }
@@ -285,7 +306,8 @@ impl super::Resolver {
             if meta.len() > read_ceiling as u64 {
                 return Err(McpError::invalid_params(
                     format!(
-                        "attachment {} is {} bytes, over the {read_ceiling}-byte limit",
+                        "attachment {} is {} bytes, over the {read_ceiling}-byte cap. Nothing \
+                         was read. Attach a smaller file.",
                         canon.display(),
                         meta.len()
                     ),
@@ -316,7 +338,7 @@ impl super::Resolver {
                 workers.insert(tree.clone(), worker);
             }
             // Cap the read one byte past the largest a single file may legally be — the
-            // greater of the two per-encoding caps `classify` enforces. The stat above
+            // caller's `max_file_bytes`. The stat above
             // fed the *batch* budget; this bounds the *per-file* read so a stat-then-read
             // swap can't slurp a raced-huge file into memory. An over-cap file comes back
             // truncated at cap+1 and `classify` refuses it loudly by length, exactly as it
@@ -333,6 +355,16 @@ impl super::Resolver {
                 })?;
             // Label the attachment with the caller's path (what they typed), not the
             // canonical one — it's their reference and it's what the model should see.
+            if bytes.len() as u64 > max_file_bytes as u64 {
+                return Err(McpError::invalid_params(
+                    format!(
+                        "attachment {} grew past the {max_file_bytes}-byte cap while it was \
+                         being read. Nothing was kept. Attach a file that is not changing.",
+                        canon.display()
+                    ),
+                    None,
+                ));
+            }
             out.push((p.clone(), bytes));
         }
         Ok(out)

@@ -80,7 +80,7 @@ pub enum Attachment {
 /// Refuse an attachment batch that busts the count or cumulative-byte budget — loud, never
 /// a silent drop (a dropped attachment the caller named would be a corrupt answer). Pure
 /// and cap-injected (the same shape as [`classify`]) so the bounds are unit-testable
-/// without cap-sized fixtures. Called twice in `resolve_attachments`: once on `count`
+/// without cap-sized fixtures. Called twice in `read_contained`: once on `count`
 /// alone (with `total = 0`) to fail fast *before* canonicalizing a huge path list, then on
 /// the real cumulative `total` (a saturating sum of metadata sizes) *before* any file is
 /// read — so an oversized batch never slurps into memory.

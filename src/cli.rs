@@ -501,8 +501,9 @@ pub struct OneshotArgs {
 /// them); the default cast is used when it has one.
 #[derive(Args, Debug)]
 pub struct DecideArgs {
-    /// What to decide about. Text piped on stdin is appended after a blank line. A value
-    /// that is a JSON object or array is sent as JSON; anything else is sent as text.
+    /// What to decide about. A value that is a JSON object or array is sent as JSON;
+    /// anything else is sent as text. Text piped on stdin is appended after a blank line,
+    /// and then the whole state is text.
     pub state: String,
 
     /// The questions as one JSON object from your question id to
@@ -1358,7 +1359,7 @@ fn fold_stdin_context(prompt: &str, bytes: &[u8]) -> Result<String, SetupError> 
         Err(_) => Err(SetupError {
             kind: "usage",
             message: format!(
-                "oneshot reads TEXT context on stdin, but the piped input isn't valid UTF-8 \
+                "this command reads TEXT context on stdin, but the piped input isn't valid UTF-8 \
                  ({} bytes) — kaibo won't send the model a prompt about data it never got. \
                  Pipe text, or pass the file with --attach (an image needs a vision-capable cast).",
                 bytes.len()
@@ -1606,10 +1607,10 @@ async fn decide_inner(
         )
         .await
         .map_err(|e| {
-            if e.code == rmcp::model::ErrorCode::INVALID_PARAMS {
-                SetupError::usage(e)
+            if e.setup {
+                SetupError::setup(e.into_mcp())
             } else {
-                SetupError::setup(e)
+                SetupError::usage(e.into_mcp())
             }
         })?;
     match prepared.client.decide(&prepared.request).await {
