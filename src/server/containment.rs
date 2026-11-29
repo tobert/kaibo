@@ -219,23 +219,36 @@ impl super::Resolver {
         &self,
         paths: &[String],
     ) -> Result<Vec<crate::attach::Attachment>, McpError> {
-        use crate::attach::{
-            check_attachment_bounds, classify, DEFAULT_MAX_ATTACHMENTS, DEFAULT_MAX_IMAGE_BYTES,
-            DEFAULT_MAX_TEXT_BYTES, DEFAULT_MAX_TOTAL_BYTES,
-        };
-        // The pre-read ceiling: whichever encoding cap is larger. `classify` applies the
-        // precise per-encoding cap after sniffing; this just bounds the read itself.
-        let read_ceiling = DEFAULT_MAX_TEXT_BYTES.max(DEFAULT_MAX_IMAGE_BYTES);
-        // Fail fast on count *before* canonicalizing the whole list (a stray glob could
-        // name thousands). The cumulative-byte budget is enforced per file below as the
-        // running total grows — before each read, so an oversized batch never slurps in.
-        check_attachment_bounds(
-            paths.len(),
-            0,
-            DEFAULT_MAX_ATTACHMENTS,
-            DEFAULT_MAX_TOTAL_BYTES,
-        )
-        .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))?;
+        use crate::attach::{classify, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_TEXT_BYTES};
+        let files = self
+            .read_contained(
+                paths,
+                DEFAULT_MAX_TEXT_BYTES.max(DEFAULT_MAX_IMAGE_BYTES),
+            )
+            .await?;
+        // Label each attachment with the caller's path (what they typed), not the
+        // canonical one — it's their reference and it's what the model should see.
+        files
+            .into_iter()
+            .map(|(p, bytes)| {
+                classify(&p, &bytes, DEFAULT_MAX_TEXT_BYTES, DEFAULT_MAX_IMAGE_BYTES)
+                    .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))
+            })
+            .collect()
+    }
+
+    /// Read the named files through the contained, read-only VFS, with no opinion on what
+    /// they hold. Returns each file's bytes beside the path the caller typed. Every check
+    /// of [`resolve_attachments`](Self::resolve_attachments) applies (count, containment,
+    /// regular file, cumulative budget); `max_file_bytes` is the per-file ceiling, checked
+    /// from metadata before a byte is read and again as a read cap against a swap.
+    pub async fn read_contained(
+        &self,
+        paths: &[String],
+        max_file_bytes: usize,
+    ) -> Result<Vec<(String, Vec<u8>)>, McpError> {
+        use crate::attach::{check_attachment_bounds, DEFAULT_MAX_ATTACHMENTS, DEFAULT_MAX_TOTAL_BYTES};
+        let read_ceiling = max_file_bytes;
         // One read-only worker per distinct containing tree, reused across attachments
         // under it (a worker owns a thread + kernel build, so we don't want one per file).
         let mut workers: std::collections::HashMap<PathBuf, KaishWorker> =
@@ -308,7 +321,7 @@ impl super::Resolver {
             // swap can't slurp a raced-huge file into memory. An over-cap file comes back
             // truncated at cap+1 and `classify` refuses it loudly by length, exactly as it
             // would refuse an honest over-cap file — same outcome, no OOM window.
-            let read_cap = DEFAULT_MAX_TEXT_BYTES.max(DEFAULT_MAX_IMAGE_BYTES) as u64 + 1;
+            let read_cap = max_file_bytes as u64 + 1;
             let bytes = workers[&tree]
                 .read_file_capped(canon.clone(), read_cap)
                 .await
@@ -320,10 +333,7 @@ impl super::Resolver {
                 })?;
             // Label the attachment with the caller's path (what they typed), not the
             // canonical one — it's their reference and it's what the model should see.
-            out.push(
-                classify(p, &bytes, DEFAULT_MAX_TEXT_BYTES, DEFAULT_MAX_IMAGE_BYTES)
-                    .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))?,
-            );
+            out.push((p.clone(), bytes));
         }
         Ok(out)
     }
