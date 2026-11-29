@@ -16,6 +16,7 @@ record. Each later release appends a new section at the top.
 ## [Unreleased]
 
 ### Added
+- `kaibo decide` asks typed questions about a state from the command line, with `--attach` and `--image-resolution`; exit codes match `oneshot`.
 - `decide` takes image (png, jpeg, gif, webp) and audio (wav, mp3) files in `attach` on a Gemini decision cast, with `image_resolution` (`low` to `ultra_high`); OpenRouter's Jev refuses them.
 - `kaibo jobs list|get|wait|cancel` reads background jobs (`job-N`) from the state db, with no server running; exits 4 for a failed, canceled, or interrupted job.
 - Preview: `kaibo serve --http` serves MCP as streamable HTTP on an owner-only Unix socket (default `$XDG_RUNTIME_DIR/kaibo/mcp.sock`; `--socket`, `[server.http] socket`); off by default, no TCP listener, no token. Setup: `kaibo://config/http`.
