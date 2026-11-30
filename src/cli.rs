@@ -523,21 +523,55 @@ pub struct OneshotArgs {
 /// `kaibo decide` — typed questions about a state, answered with probabilities and no
 /// text. Pick a cast whose `decision` slot is set with `--cast` (`kaibo config` lists
 /// them); the default cast is used when it has one.
+///
+/// Good questions: state one thing per question; write `--ask` as a claim that is true or
+/// false; give every `--choice` an `other` label when the labels might not cover the
+/// state; name an attached file as "the image" or "the audio" in the question.
 #[derive(Args, Debug)]
 pub struct DecideArgs {
     /// What to decide about. A value that is a JSON object or array is sent as JSON;
     /// anything else is sent as text. Text piped on stdin is appended after a blank line,
-    /// and then the whole state is text.
-    pub state: String,
+    /// and then the whole state is text. Optional when `--attach` is given.
+    pub state: Option<String>,
 
-    /// The questions as one JSON object from your question id to
+    /// A statement to rate, answered as the probability it is true (a `noul` question,
+    /// id `ask1`, `ask2`, ...). Write a claim, not a question:
+    /// `--ask "The image shows an error dialog."`. Repeatable.
+    #[arg(long, value_name = "STATEMENT", action = clap::ArgAction::Append)]
+    pub ask: Vec<String>,
+
+    /// A pick among labels, as `QUESTION | label, label, ...` (a `choice` question, id
+    /// `choice1`, ...). The labels are sent as typed, each meaning itself, so include an
+    /// `other` label when none of yours might fit:
+    /// `--choice "Which app is this? | terminal, browser, editor, other"`. Repeatable.
+    /// The text splits at the last `|`, then at each `,`; for a label that holds a `,`
+    /// or `|`, use `--questions`.
+    #[arg(long, value_name = "QUESTION | LABELS", action = clap::ArgAction::Append)]
+    pub choice: Vec<String>,
+
+    /// A rating on levels, as `QUESTION | level, level, ...` with the lowest first (a
+    /// `score` question, id `score1`, ...):
+    /// `--score "How severe is the error? | none, low, high"`. Repeatable.
+    #[arg(long, value_name = "QUESTION | LEVELS", action = clap::ArgAction::Append)]
+    pub score: Vec<String>,
+
+    /// The full form: one JSON object from your question id to
     /// `{"type": "choice"|"score"|"noul", "instructions": "...", "criteria": ...}`, e.g.
     /// `'{"v": {"type": "noul", "instructions": "The image shows an error dialog."}}'`.
     /// `choice` takes `criteria` as an object from label to meaning (2 to 255 labels,
     /// include `other`); `score` takes an array of 2 to 10 level names, lowest first;
     /// `noul` takes none, except `true_description` and `false_description` on Gemini.
+    /// Combines with `--ask`, `--choice`, and `--score`; an id that a flag also makes is
+    /// refused.
     #[arg(long, value_name = "JSON")]
-    pub questions: String,
+    pub questions: Option<String>,
+
+    /// Print the full `--questions` JSON that your flags expand to, then exit 0. Sends
+    /// nothing and needs no config or key; it checks the shape, not the provider's rules
+    /// (such as 2 to 10 score levels). Prints the questions even with `--json`. Copy it,
+    /// edit it, and pass it back with `--questions`.
+    #[arg(long)]
+    pub print_questions: bool,
 
     /// Image (png, jpeg, gif, webp) or audio (wav, mp3) file to send beside the state, a
     /// path inside the allowed set. Only a Gemini decision cast takes files. Repeatable.
@@ -1194,13 +1228,7 @@ async fn resolve_and_run(
     .await
     {
         Ok(out) => {
-            emit_answer(
-                args,
-                &out,
-                &cast.name,
-                &synth.model,
-                cfg.web.as_deref(),
-            );
+            emit_answer(args, &out, &cast.name, &synth.model, cfg.web.as_deref());
             Ok(EXIT_OK)
         }
         // A provider/model-loop failure is its own exit code — the consultation ran and
@@ -1564,6 +1592,20 @@ async fn oneshot_inner(
 /// contract and exit taxonomy as oneshot: usage 2, setup 3, provider failure 4.
 pub async fn run_decide(common: CommonArgs, args: DecideArgs) -> i32 {
     init_cli_logging();
+    if args.print_questions {
+        // Before config: a preview needs no key, cast, or root.
+        return match typed_decide_questions(&args) {
+            Ok(q) => {
+                println!("{}", serde_json::to_string_pretty(&q).unwrap_or_default());
+                EXIT_OK
+            }
+            Err(SetupError {
+                kind,
+                message,
+                code,
+            }) => fail_preflight(args.json, kind, message, code),
+        };
+    }
     let config = match load_config(&common) {
         Ok(c) => c,
         Err(e) => {
@@ -1597,25 +1639,130 @@ fn decide_state(state: &str) -> serde_json::Value {
     }
 }
 
+/// The state sent when only files are given: the questions then speak of "the image".
+const DECIDE_ATTACH_ONLY: &str = "See the attached file.";
+
+/// Split `QUESTION | a, b, c` at its last `|` into the question and its trimmed items.
+fn split_items(flag: &str, spec: &str) -> Result<(String, Vec<String>), String> {
+    let shape = format!("`{flag}` takes `QUESTION | item, item, ...`, got {spec:?}");
+    let (question, items) = spec.rsplit_once('|').ok_or(shape.clone())?;
+    let items: Vec<String> = items.split(',').map(|s| s.trim().to_string()).collect();
+    if question.trim().is_empty() || items.iter().any(|s| s.is_empty()) {
+        return Err(shape);
+    }
+    Ok((question.trim().to_string(), items))
+}
+
+/// Build the question map from `--questions` plus `--ask`, `--choice`, and `--score`.
+/// Flag questions get the ids `ask1`, `choice1`, `score1`, ...; an id that `--questions`
+/// already uses is refused rather than replaced.
+fn decide_questions(
+    args: &DecideArgs,
+) -> Result<serde_json::Map<String, serde_json::Value>, String> {
+    use serde_json::{json, Map, Value};
+    let mut map = match &args.questions {
+        None => Map::new(),
+        Some(text) => match serde_json::from_str::<Value>(text) {
+            Ok(Value::Object(m)) => m,
+            Ok(_) => {
+                return Err(
+                    "`--questions` must be one JSON object from question id to question".into(),
+                )
+            }
+            Err(e) => {
+                return Err(format!(
+                    "`--questions` is not a valid question map: {e}. Pass one JSON object \
+                     from question id to `{{\"type\": \"noul\", \"instructions\": \"...\"}}`; \
+                     `kaibo decide --help` shows the shapes."
+                ))
+            }
+        },
+    };
+    let mut put = |id: String, q: Value| -> Result<(), String> {
+        if map.contains_key(&id) {
+            return Err(format!(
+                "question id `{id}` is in `--questions` and also made by a flag; rename it in `--questions`"
+            ));
+        }
+        map.insert(id, q);
+        Ok(())
+    };
+    for (i, text) in args.ask.iter().enumerate() {
+        if text.trim().is_empty() {
+            return Err("`--ask` is empty; write the claim to rate".into());
+        }
+        put(
+            format!("ask{}", i + 1),
+            json!({"type": "noul", "instructions": text}),
+        )?;
+    }
+    for (i, spec) in args.choice.iter().enumerate() {
+        let (question, labels) = split_items("--choice", spec)?;
+        let criteria: std::collections::BTreeMap<_, _> =
+            labels.iter().map(|l| (l.clone(), l.clone())).collect();
+        if criteria.len() != labels.len() {
+            return Err(format!("`--choice` repeats a label in {spec:?}"));
+        }
+        put(
+            format!("choice{}", i + 1),
+            json!({"type": "choice", "instructions": question, "criteria": criteria}),
+        )?;
+    }
+    for (i, spec) in args.score.iter().enumerate() {
+        let (question, levels) = split_items("--score", spec)?;
+        put(
+            format!("score{}", i + 1),
+            json!({"type": "score", "instructions": question, "criteria": levels}),
+        )?;
+    }
+    if map.is_empty() {
+        return Err(
+            "no questions: pass `--ask`, `--choice`, `--score`, or `--questions`; \
+                     `kaibo decide --help` shows each"
+                .into(),
+        );
+    }
+    Ok(map)
+}
+
+/// The question map from the flags, checked for shape (not for provider rules).
+fn typed_decide_questions(
+    args: &DecideArgs,
+) -> Result<std::collections::BTreeMap<String, crate::decide::Question>, SetupError> {
+    let usage = |message: String| SetupError {
+        kind: "usage",
+        message,
+        code: EXIT_USAGE,
+    };
+    let map = decide_questions(args).map_err(usage)?;
+    serde_json::from_value(serde_json::Value::Object(map))
+        .map_err(|e| usage(format!("`--questions` is not a valid question map: {e}")))
+}
+
 async fn decide_inner(
     common: &CommonArgs,
     args: &DecideArgs,
     resolver: &Resolver,
 ) -> Result<i32, SetupError> {
-    let questions = serde_json::from_str(&args.questions).map_err(|e| SetupError {
-        kind: "usage",
-        message: format!(
-            "`--questions` is not a valid question map: {e}. Pass one JSON object from \
-             question id to `{{\"type\": \"noul\", \"instructions\": \"...\"}}`; \
-             `kaibo decide --help` shows the shapes."
-        ),
-        code: EXIT_USAGE,
-    })?;
-    let state = prompt_with_stdin(&args.state)?;
-    let state = if state == args.state {
+    let questions = typed_decide_questions(args)?;
+    let given = match &args.state {
+        Some(given) => given.as_str(),
+        None if !args.attach.is_empty() => DECIDE_ATTACH_ONLY,
+        None => {
+            return Err(SetupError {
+                kind: "usage",
+                message: "no state: pass STATE as the first argument, or `--attach` a file \
+                          to decide about"
+                    .into(),
+                code: EXIT_USAGE,
+            })
+        }
+    };
+    let state = prompt_with_stdin(given)?;
+    let state = if state == given && args.state.is_some() {
         decide_state(&state)
     } else {
-        // Text was piped in beside the argument, so the whole state is text.
+        // Text was piped in beside the argument, or only files were given: all text.
         serde_json::Value::String(state)
     };
     let prepared = resolver
@@ -4038,7 +4185,7 @@ mod tests {
         assert_eq!(cli.common.cast.as_deref(), Some("gemini-judge"));
         match cli.command {
             Some(Command::Decide(d)) => {
-                assert_eq!(d.state, "the page");
+                assert_eq!(d.state.as_deref(), Some("the page"));
                 assert_eq!(d.attach, vec!["a.png", "b.wav"]);
                 assert_eq!(
                     d.image_resolution,
@@ -4048,8 +4195,8 @@ mod tests {
             }
             other => panic!("expected decide, got {other:?}"),
         }
-        // `--questions` is required: a decision with no question is not a command.
-        assert!(Cli::try_parse_from(["kaibo", "decide", "s"]).is_err());
+        // A missing question is refused at run time (exit 2), after parsing.
+        assert!(Cli::try_parse_from(["kaibo", "decide", "s"]).is_ok());
     }
 
     #[test]

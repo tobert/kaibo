@@ -118,6 +118,9 @@ fn serve_once(body: &'static str) -> (String, mpsc::Receiver<String>) {
 
 const ANSWER: &str = r#"{"answers":{"v":{"type":"noul","noul":0.91,"confidence":0.91}},"usage":{"total_input_tokens":1100,"total_output_tokens":0,"total_tokens":1100}}"#;
 
+/// The same reply for a question the flags named `ask1`.
+const ASK_ANSWER: &str = r#"{"answers":{"ask1":{"type":"noul","noul":0.91,"confidence":0.91}},"usage":{"total_input_tokens":1100,"total_output_tokens":0,"total_tokens":1100}}"#;
+
 /// An image rides to the provider as a typed part, the answers print, and exit is 0.
 #[test]
 fn an_attached_image_is_sent_and_the_answers_print() {
@@ -163,7 +166,12 @@ fn json_prints_one_envelope() {
     let (base, _rx) = serve_once(ANSWER);
     config(home.path(), &base, &key);
 
-    let run = decide(work.path(), home.path(), &["s", "--questions", NOUL, "--json"], None);
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["s", "--questions", NOUL, "--json"],
+        None,
+    );
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
     let v: serde_json::Value = serde_json::from_str(run.stdout.trim()).expect("one JSON value");
     assert_eq!(v["cast"], "judge");
@@ -219,7 +227,11 @@ fn a_file_outside_the_allowed_set_exits_3() {
 fn a_missing_key_exits_3() {
     let home = tempdir().unwrap();
     let work = tempdir().unwrap();
-    config(home.path(), "http://127.0.0.1:1", &home.path().join("no-such-key"));
+    config(
+        home.path(),
+        "http://127.0.0.1:1",
+        &home.path().join("no-such-key"),
+    );
 
     let run = decide(work.path(), home.path(), &["s", "--questions", NOUL], None);
     assert_eq!(run.code, 3, "stdout: {} stderr: {}", run.stdout, run.stderr);
@@ -234,7 +246,176 @@ fn malformed_questions_exit_2() {
     std::fs::write(&key, "k\n").unwrap(); // test-only temp file
     config(home.path(), "http://127.0.0.1:1", &key);
 
-    let run = decide(work.path(), home.path(), &["s", "--questions", "{nope"], None);
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["s", "--questions", "{nope"],
+        None,
+    );
     assert_eq!(run.code, 2, "stderr: {}", run.stderr);
     assert!(run.stderr.contains("question"), "{}", run.stderr);
+}
+
+/// `--print-questions` prints the JSON the flags expand to and exits 0, with no config
+/// and no key: the flags are literal, so `--choice` labels are sent as typed.
+#[test]
+fn print_questions_shows_the_expansion_without_a_key() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let run = decide(
+        work.path(),
+        home.path(),
+        &[
+            "--print-questions",
+            "--ask",
+            "The image shows an error dialog.",
+            "--choice",
+            "Which app? | terminal, browser, other",
+            "--score",
+            "How severe? | none, low, high",
+        ],
+        None,
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let v: serde_json::Value = serde_json::from_str(&run.stdout).expect("stdout is JSON");
+    assert_eq!(v["ask1"]["type"], "noul");
+    assert_eq!(
+        v["ask1"]["instructions"],
+        "The image shows an error dialog."
+    );
+    assert_eq!(v["choice1"]["criteria"]["browser"], "browser");
+    assert!(v["choice1"]["criteria"].get("other").is_some());
+    assert_eq!(
+        v["choice1"]["criteria"].as_object().unwrap().len(),
+        3,
+        "no label added"
+    );
+    assert_eq!(
+        v["score1"]["criteria"],
+        serde_json::json!(["none", "low", "high"])
+    );
+}
+
+/// A flag question that reuses a `--questions` id is refused, not silently replaced.
+#[test]
+fn a_repeated_question_id_exits_2() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let run = decide(
+        work.path(),
+        home.path(),
+        &[
+            "--print-questions",
+            "--ask",
+            "x",
+            "--questions",
+            r#"{"ask1":{"type":"noul","instructions":"y"}}"#,
+        ],
+        None,
+    );
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("ask1"), "{}", run.stderr);
+}
+
+/// A `--choice` with no `|` is a usage error that shows the shape.
+#[test]
+fn a_choice_without_labels_exits_2() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["--print-questions", "--choice", "Which app?"],
+        None,
+    );
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("QUESTION | item"), "{}", run.stderr);
+}
+
+/// No question flag at all is a usage error, and so is no state with no file.
+#[test]
+fn no_questions_or_no_state_exits_2() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let run = decide(work.path(), home.path(), &["s"], None);
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("no questions"), "{}", run.stderr);
+
+    let key = home.path().join("key");
+    std::fs::write(&key, "k\n").unwrap(); // test-only temp file
+    config(home.path(), "http://127.0.0.1:1", &key);
+    let run = decide(work.path(), home.path(), &["--ask", "x"], None);
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("no state"), "{}", run.stderr);
+}
+
+/// With only a file, the state is the placeholder; piped text is appended to it, and the
+/// questions come from `--ask`.
+#[test]
+fn an_attachment_with_no_state_sends_the_placeholder_and_piped_text() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let key = home.path().join("key");
+    std::fs::write(&key, "k\n").unwrap(); // test-only temp file
+    std::fs::write(work.path().join("shot.png"), png()).unwrap(); // test-only temp file
+    let (base, rx) = serve_once(ASK_ANSWER);
+    config(home.path(), &base, &key);
+
+    let run = decide(
+        work.path(),
+        home.path(),
+        &[
+            "--attach",
+            "shot.png",
+            "--ask",
+            "The image shows a timeout.",
+        ],
+        Some("Focus on the error code\n"),
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let req = rx.recv().unwrap();
+    assert!(
+        req.contains(r"See the attached file.\n\nFocus on the error code"),
+        "{req}"
+    );
+    assert!(req.contains("The image shows a timeout."), "{req}");
+    assert!(req.contains("\"type\":\"image\""), "{req}");
+}
+
+/// A preview does not read config: a broken one does not stop it.
+#[test]
+fn print_questions_ignores_a_broken_config() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("config/kaibo")).unwrap(); // test-only temp dir
+    std::fs::write(home.path().join("config/kaibo/config.toml"), "[[[nope").unwrap(); // test-only temp file
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["--print-questions", "--ask", "x"],
+        None,
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(run.stdout.contains("ask1"), "{}", run.stdout);
+}
+
+/// A blank `--ask` and a non-question `--questions` value fail the preview too.
+#[test]
+fn print_questions_refuses_what_the_real_call_would() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["--print-questions", "--ask", "  "],
+        None,
+    );
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["--print-questions", "--questions", r#"{"q":42}"#],
+        None,
+    );
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
 }
