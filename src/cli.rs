@@ -544,6 +544,8 @@ pub struct DecideArgs {
     /// `choice1`, ...). The labels are sent as typed, each meaning itself, so include an
     /// `other` label when none of yours might fit:
     /// `--choice "Which app is this? | terminal, browser, editor, other"`. Repeatable.
+    /// The text splits at the last `|`, then at each `,`; for a label that holds a `,`
+    /// or `|`, use `--questions`.
     #[arg(long, value_name = "QUESTION | LABELS", action = clap::ArgAction::Append)]
     pub choice: Vec<String>,
 
@@ -559,12 +561,15 @@ pub struct DecideArgs {
     /// `choice` takes `criteria` as an object from label to meaning (2 to 255 labels,
     /// include `other`); `score` takes an array of 2 to 10 level names, lowest first;
     /// `noul` takes none, except `true_description` and `false_description` on Gemini.
-    /// Combines with `--ask`, `--choice`, and `--score`; a repeated id is refused.
+    /// Combines with `--ask`, `--choice`, and `--score`; an id that a flag also makes is
+    /// refused.
     #[arg(long, value_name = "JSON")]
     pub questions: Option<String>,
 
     /// Print the full `--questions` JSON that your flags expand to, then exit 0. Sends
-    /// nothing and needs no key. Copy it, edit it, and pass it back with `--questions`.
+    /// nothing and needs no config or key; it checks the shape, not the provider's rules
+    /// (such as 2 to 10 score levels). Prints the questions even with `--json`. Copy it,
+    /// edit it, and pass it back with `--questions`.
     #[arg(long)]
     pub print_questions: bool,
 
@@ -1587,6 +1592,20 @@ async fn oneshot_inner(
 /// contract and exit taxonomy as oneshot: usage 2, setup 3, provider failure 4.
 pub async fn run_decide(common: CommonArgs, args: DecideArgs) -> i32 {
     init_cli_logging();
+    if args.print_questions {
+        // Before config: a preview needs no key, cast, or root.
+        return match typed_decide_questions(&args) {
+            Ok(q) => {
+                println!("{}", serde_json::to_string_pretty(&q).unwrap_or_default());
+                EXIT_OK
+            }
+            Err(SetupError {
+                kind,
+                message,
+                code,
+            }) => fail_preflight(args.json, kind, message, code),
+        };
+    }
     let config = match load_config(&common) {
         Ok(c) => c,
         Err(e) => {
@@ -1669,6 +1688,9 @@ fn decide_questions(
         Ok(())
     };
     for (i, text) in args.ask.iter().enumerate() {
+        if text.trim().is_empty() {
+            return Err("`--ask` is empty; write the claim to rate".into());
+        }
         put(
             format!("ask{}", i + 1),
             json!({"type": "noul", "instructions": text}),
@@ -1703,40 +1725,29 @@ fn decide_questions(
     Ok(map)
 }
 
+/// The question map from the flags, checked for shape (not for provider rules).
+fn typed_decide_questions(
+    args: &DecideArgs,
+) -> Result<std::collections::BTreeMap<String, crate::decide::Question>, SetupError> {
+    let usage = |message: String| SetupError {
+        kind: "usage",
+        message,
+        code: EXIT_USAGE,
+    };
+    let map = decide_questions(args).map_err(usage)?;
+    serde_json::from_value(serde_json::Value::Object(map))
+        .map_err(|e| usage(format!("`--questions` is not a valid question map: {e}")))
+}
+
 async fn decide_inner(
     common: &CommonArgs,
     args: &DecideArgs,
     resolver: &Resolver,
 ) -> Result<i32, SetupError> {
-    let questions = decide_questions(args).map_err(|message| SetupError {
-        kind: "usage",
-        message,
-        code: EXIT_USAGE,
-    })?;
-    if args.print_questions {
-        println!(
-            "{}",
-            serde_json::to_string_pretty(&questions).unwrap_or_default()
-        );
-        return Ok(EXIT_OK);
-    }
-    let questions =
-        serde_json::from_value(serde_json::Value::Object(questions)).map_err(|e| SetupError {
-            kind: "usage",
-            message: format!("`--questions` is not a valid question map: {e}"),
-            code: EXIT_USAGE,
-        })?;
-    let state = match &args.state {
-        Some(given) => {
-            let state = prompt_with_stdin(given)?;
-            if &state == given {
-                decide_state(&state)
-            } else {
-                // Text was piped in beside the argument, so the whole state is text.
-                serde_json::Value::String(state)
-            }
-        }
-        None if !args.attach.is_empty() => serde_json::Value::String(DECIDE_ATTACH_ONLY.into()),
+    let questions = typed_decide_questions(args)?;
+    let given = match &args.state {
+        Some(given) => given.as_str(),
+        None if !args.attach.is_empty() => DECIDE_ATTACH_ONLY,
         None => {
             return Err(SetupError {
                 kind: "usage",
@@ -1746,6 +1757,13 @@ async fn decide_inner(
                 code: EXIT_USAGE,
             })
         }
+    };
+    let state = prompt_with_stdin(given)?;
+    let state = if state == given && args.state.is_some() {
+        decide_state(&state)
+    } else {
+        // Text was piped in beside the argument, or only files were given: all text.
+        serde_json::Value::String(state)
     };
     let prepared = resolver
         .prepare_decide(

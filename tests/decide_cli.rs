@@ -118,6 +118,9 @@ fn serve_once(body: &'static str) -> (String, mpsc::Receiver<String>) {
 
 const ANSWER: &str = r#"{"answers":{"v":{"type":"noul","noul":0.91,"confidence":0.91}},"usage":{"total_input_tokens":1100,"total_output_tokens":0,"total_tokens":1100}}"#;
 
+/// The same reply for a question the flags named `ask1`.
+const ASK_ANSWER: &str = r#"{"answers":{"ask1":{"type":"noul","noul":0.91,"confidence":0.91}},"usage":{"total_input_tokens":1100,"total_output_tokens":0,"total_tokens":1100}}"#;
+
 /// An image rides to the provider as a typed part, the answers print, and exit is 0.
 #[test]
 fn an_attached_image_is_sent_and_the_answers_print() {
@@ -344,4 +347,75 @@ fn no_questions_or_no_state_exits_2() {
     let run = decide(work.path(), home.path(), &["--ask", "x"], None);
     assert_eq!(run.code, 2, "stderr: {}", run.stderr);
     assert!(run.stderr.contains("no state"), "{}", run.stderr);
+}
+
+/// With only a file, the state is the placeholder; piped text is appended to it, and the
+/// questions come from `--ask`.
+#[test]
+fn an_attachment_with_no_state_sends_the_placeholder_and_piped_text() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let key = home.path().join("key");
+    std::fs::write(&key, "k\n").unwrap(); // test-only temp file
+    std::fs::write(work.path().join("shot.png"), png()).unwrap(); // test-only temp file
+    let (base, rx) = serve_once(ASK_ANSWER);
+    config(home.path(), &base, &key);
+
+    let run = decide(
+        work.path(),
+        home.path(),
+        &[
+            "--attach",
+            "shot.png",
+            "--ask",
+            "The image shows a timeout.",
+        ],
+        Some("Focus on the error code\n"),
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let req = rx.recv().unwrap();
+    assert!(
+        req.contains(r"See the attached file.\n\nFocus on the error code"),
+        "{req}"
+    );
+    assert!(req.contains("The image shows a timeout."), "{req}");
+    assert!(req.contains("\"type\":\"image\""), "{req}");
+}
+
+/// A preview does not read config: a broken one does not stop it.
+#[test]
+fn print_questions_ignores_a_broken_config() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    std::fs::create_dir_all(home.path().join("config/kaibo")).unwrap(); // test-only temp dir
+    std::fs::write(home.path().join("config/kaibo/config.toml"), "[[[nope").unwrap(); // test-only temp file
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["--print-questions", "--ask", "x"],
+        None,
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    assert!(run.stdout.contains("ask1"), "{}", run.stdout);
+}
+
+/// A blank `--ask` and a non-question `--questions` value fail the preview too.
+#[test]
+fn print_questions_refuses_what_the_real_call_would() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["--print-questions", "--ask", "  "],
+        None,
+    );
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["--print-questions", "--questions", r#"{"q":42}"#],
+        None,
+    );
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
 }
