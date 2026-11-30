@@ -135,26 +135,18 @@ impl Resolver {
                     None,
                 )));
             }
-            // The per-file ceiling is the whole call's budget, so a single file up to it
-            // reaches `classify_media`, whose refusals name the image or audio cap.
+            // Both ceilings apply before a byte is read: the audio cap is the larger
+            // per-file cap, and `classify_media` then names the image cap for an image.
             let files = self
-                .read_contained(&call.attach, crate::decide::MAX_MEDIA_TOTAL_BYTES)
+                .read_contained(
+                    &call.attach,
+                    crate::decide::MAX_AUDIO_BYTES,
+                    crate::decide::MAX_MEDIA_TOTAL_BYTES as u64,
+                )
                 .await
                 .map_err(PrepareError::setup)?;
             let mut media = Vec::with_capacity(files.len());
-            let mut total = 0usize;
             for (path, bytes) in files {
-                total = total.saturating_add(bytes.len());
-                if total > crate::decide::MAX_MEDIA_TOTAL_BYTES {
-                    return Err(PrepareError::usage(McpError::invalid_params(
-                        format!(
-                            "the attached files reach {total} bytes at `{path}`, over the {} \
-                             bytes one `decide` call sends. Attach fewer or smaller files.",
-                            crate::decide::MAX_MEDIA_TOTAL_BYTES
-                        ),
-                        None,
-                    )));
-                }
                 media.push(
                     crate::decide::classify_media(&path, &bytes, call.image_resolution)
                         .map_err(|e| PrepareError::usage(McpError::invalid_params(e, None)))?,

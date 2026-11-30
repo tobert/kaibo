@@ -224,6 +224,7 @@ impl super::Resolver {
             .read_contained(
                 paths,
                 DEFAULT_MAX_TEXT_BYTES.max(DEFAULT_MAX_IMAGE_BYTES),
+                crate::attach::DEFAULT_MAX_TOTAL_BYTES,
             )
             .await?;
         // Label each attachment with the caller's path (what they typed), not the
@@ -240,20 +241,22 @@ impl super::Resolver {
     /// Read the named files through the read-only VFS and return each one's bytes beside
     /// the path the caller typed. Same checks as
     /// [`resolve_attachments`](Self::resolve_attachments); `max_file_bytes` is the
-    /// per-file ceiling, checked from metadata and again on the bytes read.
+    /// per-file ceiling and `max_total_bytes` the ceiling for all files together; both are
+    /// checked from metadata before a byte is read, and the per-file one again on the bytes.
     pub(crate) async fn read_contained(
         &self,
         paths: &[String],
         max_file_bytes: usize,
+        max_total_bytes: u64,
     ) -> Result<Vec<(String, Vec<u8>)>, McpError> {
-        use crate::attach::{check_attachment_bounds, DEFAULT_MAX_ATTACHMENTS, DEFAULT_MAX_TOTAL_BYTES};
+        use crate::attach::{check_attachment_bounds, DEFAULT_MAX_ATTACHMENTS};
         let read_ceiling = max_file_bytes;
         // Check the count before canonicalizing the list.
         check_attachment_bounds(
             paths.len(),
             0,
             DEFAULT_MAX_ATTACHMENTS,
-            DEFAULT_MAX_TOTAL_BYTES,
+            max_total_bytes,
         )
         .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))?;
         // One read-only worker per distinct containing tree, reused across attachments
@@ -315,7 +318,7 @@ impl super::Resolver {
                 out.len() + 1,
                 total_bytes,
                 DEFAULT_MAX_ATTACHMENTS,
-                DEFAULT_MAX_TOTAL_BYTES,
+                max_total_bytes,
             )
             .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))?;
             // Read *through the VFS* rooted at the containing tree — see the doc-comment.

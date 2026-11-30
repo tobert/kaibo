@@ -6564,8 +6564,7 @@ mod tests {
         let mut input = decide_input(None, risk_question());
         input.attach = vec![a.display().to_string(), b.display().to_string()];
         let err = h.decide(Parameters(input)).await.expect_err("over the total");
-        assert!(err.message.contains("over the"), "{}", err.message);
-        assert!(err.message.contains("b.wav"), "{}", err.message);
+        assert!(err.message.contains("12582912-byte budget"), "{}", err.message);
         assert!(err.message.contains("fewer or smaller"), "{}", err.message);
     }
 
