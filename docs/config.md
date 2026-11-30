@@ -320,7 +320,7 @@ Gemini Decisions API (`POST /v1beta/decisions` under the backend's host), model
 `gemini-decision-1`; the state is sent as text (a JSON state as its JSON text), answers
 carry a `confidence`, a `noul` question may describe its answers with `criteria`
 `{"true_description": "...", "false_description": "..."}` (refused on `openrouter`, whose Jev
-ignores them), and the reply reports tokens but no cost. A decision slot on any
+ignores them), and the reply reports tokens but no cost. `decide` also takes image files (png, jpeg, gif, webp; 5 MB each) and audio files (wav, mp3; 10 MB each, 12 MB in all) in `attach` on a `gemini` decision slot, sent as typed `image` and `audio` parts after the state text; a `decision` slot on `openrouter` reads text only and refuses them. `image_resolution` sets the tokens per image: `low` 256, `medium` 529, `high` 1089 (the default), `ultra_high` (audio ignores it). A decision slot on any
 other kind is a load error. Like a media slot it runs no reasoning loop, so reasoning tunables
 written on it are inert.
 

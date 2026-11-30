@@ -57,6 +57,7 @@ use crate::web::WebSession;
 mod cas_read;
 mod config_resource;
 mod containment;
+mod decide_call;
 mod dossier;
 pub(crate) mod hosts;
 #[cfg(unix)]
@@ -64,6 +65,9 @@ pub mod http;
 pub(crate) mod render;
 mod resolver;
 
+pub use decide_call::{
+    decision_failure, render_decision, DecideCall, PrepareError, PreparedDecide,
+};
 pub use resolver::Resolver;
 
 // Re-exported for the CLI front door (`crate::cli`), which renders the same answer
@@ -686,7 +690,7 @@ pub struct GenerateInputRef {
 #[serde(deny_unknown_fields)]
 pub struct DecideInput {
     /// What to decide about: a string, or a JSON object or array. The model reads nothing
-    /// else, so include everything the questions need. The provider refuses a state past
+    /// else, so include everything the questions need (files in `attach` ride beside it). The provider refuses a state past
     /// its context limit (about 32k tokens) with `max_tokens_exceeded`; it does not
     /// truncate.
     pub state: serde_json::Value,
@@ -699,6 +703,23 @@ pub struct DecideInput {
     /// cast, where `{"true_description": ..., "false_description": ...}` says what each answer
     /// means (either key alone is fine). At least one question.
     pub questions: std::collections::BTreeMap<String, crate::decide::Question>,
+
+    /// Image and audio files to send beside `state`, as paths in the allowed set (for
+    /// example `["/work/shot.png", "/work/call.wav"]`). Images are png, jpeg, gif, or
+    /// webp, up to 5 MB each; audio is wav or mp3, up to 10 MB each; all files together
+    /// stay under 12 MB. kaibo reads them, so their bytes never pass through your context.
+    /// Only a cast whose `decision` slot is on a `gemini` backend takes files; any other
+    /// decision slot refuses them. Text files are refused: put text in `state`. Refer to
+    /// them in `instructions` as "the image" or "the audio", or "the first image".
+    #[serde(default)]
+    pub attach: Vec<String>,
+
+    /// How closely the model reads each `attach` image: `low`, `medium`, `high`,
+    /// or `ultra_high`. Omit it for the provider's default, `high` (about 1,100 tokens
+    /// per image; `low` is about 260). `low` is enough to tell a screenshot's state;
+    /// raise it for small text or fine detail. Audio ignores it.
+    #[serde(default)]
+    pub image_resolution: Option<crate::decide::ImageResolution>,
 
     /// Which cast (model team) answers. Omit it when exactly one cast has a `decision`
     /// slot, and that cast answers; with two or more, name one. `kaibo://config` lists
@@ -2785,119 +2806,50 @@ impl KaiboHandler {
             fall between levels. `noul` answers the probability that the statement in \
             `instructions` is true; on a Gemini cast its criteria may give \
             `true_description` and `false_description`. The model writes no explanation, so ask \
-            narrow questions. It reads only what you send and has no codebase access. Omit \
+            narrow questions. It reads only what you send and has no codebase access; \
+            `attach` sends image and audio files too, on a Gemini cast only. Omit \
             `cast` when one cast has a decision slot. For reasoned answers with citations, use `consult`."
     )]
     pub async fn decide(
         &self,
         Parameters(input): Parameters<DecideInput>,
     ) -> Result<CallToolResult, McpError> {
-        let mut cast = self.resolve_cast(input.cast.clone())?;
-        // An omitted `cast` on a server whose default cannot decide uses the one cast that
-        // can; with two or more, the refusal below names them rather than picking.
-        let deciders: Vec<&String> = self
-            .config
-            .casts
-            .keys()
-            .filter(|name| self.config.cast_can_decide(name))
-            .collect();
-        if input.cast.is_none() && cast.slot(ModelRole::Decision).is_none() {
-            if let [only] = deciders.as_slice() {
-                cast = self.resolve_cast(Some((*only).clone()))?;
-            }
-        }
-        let Some(slot) = cast.slot(ModelRole::Decision) else {
-            let named = if deciders.is_empty() {
-                String::new()
-            } else {
-                format!(
-                    " Casts with a `decision` slot: {}.",
-                    deciders
-                        .iter()
-                        .map(|n| format!("`{n}`"))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                )
-            };
-            return Err(McpError::invalid_params(
-                format!(
-                    "cast `{}` has no `decision` slot, so it cannot decide. Pass `cast` \
-                     naming one whose `decision` slot points at an `openrouter` or `gemini` \
-                     backend; \
-                     when `cast` is omitted the default applies, set by `[server] cast` in \
-                     config.toml.{named} kaibo://config lists the configured casts and \
-                     their slots.",
-                    cast.name,
-                ),
-                None,
-            ));
-        };
-        let backend = self
-            .config
-            .resolve_backend(&slot.backend)
-            .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
-        let Some(wire) = crate::decide::DecisionsWire::for_kind(backend.kind) else {
-            return Err(McpError::internal_error(
-                format!(
-                    "backend `{}` (kind `{}`) has no Decisions route; config load \
-                     should have refused this cast",
-                    backend.name,
-                    backend.kind.canonical_name(),
-                ),
-                None,
-            ));
-        };
-        let url = match &self.decisions_url {
-            Some(url) => url.clone(),
-            None => wire.url(backend.base_url.as_deref()),
-        };
-        // Validate before resolving the key: the key may come from an operator command.
-        let mut request = crate::decide::DecisionRequest::new_for(
-            wire,
-            slot.id.clone(),
-            input.state,
-            input.questions,
-        )
-        .map_err(|e| McpError::invalid_params(e.to_string(), None))?;
-        // The backend's `data_collection` pin rides this request too, as it does every
-        // OpenRouter completion.
-        if backend.data_collection == crate::config::DataCollection::Deny {
-            request = request.deny_data_collection();
-        }
-        let key = backend.resolve_key().map_err(|e| {
-            McpError::invalid_params(format!("cast `{}` decision slot: {e:#}", cast.name), None)
-        })?;
-        let client = crate::decide::DecisionClient::new(url, key, backend.request_timeout)
-            .map_err(|e| McpError::internal_error(format!("{e:#}"), None))?;
-
+        let prepared = self
+            .resolver
+            .prepare_decide(
+                decide_call::DecideCall {
+                    state: input.state,
+                    questions: input.questions,
+                    attach: input.attach,
+                    image_resolution: input.image_resolution,
+                    cast: input.cast,
+                },
+                self.decisions_url.clone(),
+            )
+            .await
+            .map_err(decide_call::PrepareError::into_mcp)?;
         let span = tracing::info_span!(
             "decide",
-            cast = %cast.name,
-            model = %slot.id,
+            cast = %prepared.cast,
+            model = %prepared.model,
             otel.status_code = tracing::field::Empty,
         );
-        match client.decide(&request).instrument(span.clone()).await {
+        match prepared
+            .client
+            .decide(&prepared.request)
+            .instrument(span.clone())
+            .await
+        {
             Ok(resp) => {
-                let body = serde_json::to_string_pretty(&resp.answers)
+                let text = decide_call::render_decision(&prepared.cast, &resp)
                     .map_err(|e| McpError::internal_error(e.to_string(), None))?;
-                Ok(CallToolResult::success(vec![ContentBlock::text(format!(
-                    "{body}\n\n———\nkaibo · cast `{}` · model `{}`{}",
-                    cast.name,
-                    resp.model,
-                    resp.usage
-                        .footer()
-                        .map(|line| format!("\n{line}"))
-                        .unwrap_or_default(),
-                ))]))
+                Ok(CallToolResult::success(vec![ContentBlock::text(text)]))
             }
             Err(e) => {
                 span.record("otel.status_code", "ERROR");
-                Ok(CallToolResult::error(vec![ContentBlock::text(format!(
-                    "decide failed on cast `{}` (model `{}`): {e}. {}",
-                    cast.name,
-                    slot.id,
-                    e.next_step(),
-                ))]))
+                Ok(CallToolResult::error(vec![ContentBlock::text(
+                    decide_call::decision_failure(&prepared.cast, &prepared.model, &e),
+                )]))
             }
         }
     }
@@ -6520,6 +6472,173 @@ mod tests {
             "{req}"
         );
         assert!(!req.contains("\"state\""), "{req}");
+    }
+
+    /// An attached image rides as a typed part after the state text, with its resolution.
+    #[tokio::test]
+    async fn decide_attach_sends_an_image_part_on_the_gemini_wire() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let img = dir.path().join("shot.png");
+        std::fs::write(&img, png_bytes()).unwrap(); // test-only temp file, not the project
+        let key = dir.path().join("gem-key");
+        std::fs::write(&key, "gem-secret\n").unwrap(); // test-only temp file
+        let toml = format!(
+            "[backends.gem]\nkind = \"gemini\"\napi_key_file = {:?}\n\n\
+             [casts.judge]\ndecision = \"gem/gemini-decision-1\"\n\n\
+             [server]\ncast = \"judge\"\nallow_paths = [{:?}]\n",
+            key.display().to_string(),
+            dir.path().display().to_string()
+        );
+        let (url, rx) = decide_capture(
+            r#"{"answers":{"verdict":{"type":"choice","choice":"risky","probabilities":{"safe":0.1,"risky":0.9},"confidence":0.9}},"usage":{"total_input_tokens":300,"total_output_tokens":0,"total_tokens":300}}"#,
+        )
+        .await;
+        let h = hermetic_handler_from_toml(&toml).with_decisions_url(url);
+        let mut input = decide_input(None, risk_question());
+        input.attach = vec![img.display().to_string()];
+        input.image_resolution = Some(crate::decide::ImageResolution::Low);
+        let text = result_text(h.decide(Parameters(input)).await.expect("decide succeeds"));
+        assert!(text.contains("\"choice\": \"risky\""), "{text}");
+        let req = rx.await.unwrap();
+        assert!(req.contains("\"type\":\"image\""), "{req}");
+        assert!(req.contains("\"mime_type\":\"image/png\""), "{req}");
+        assert!(req.contains("\"resolution\":\"low\""), "{req}");
+        assert!(req.contains("\"text\":\"git push --force origin main\""), "{req}");
+    }
+
+    /// A WAV file in `attach` rides as a typed `audio` part, labeled by its bytes.
+    #[tokio::test]
+    async fn decide_attach_sends_an_audio_part_on_the_gemini_wire() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let clip = dir.path().join("clip.dat"); // the name says nothing; the bytes do
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        wav.extend_from_slice(&[0u8; 16]);
+        std::fs::write(&clip, &wav).unwrap(); // test-only temp file, not the project
+        let key = dir.path().join("gem-key");
+        std::fs::write(&key, "gem-secret\n").unwrap(); // test-only temp file
+        let toml = format!(
+            "[backends.gem]\nkind = \"gemini\"\napi_key_file = {:?}\n\n\
+             [casts.judge]\ndecision = \"gem/gemini-decision-1\"\n\n\
+             [server]\ncast = \"judge\"\nallow_paths = [{:?}]\n",
+            key.display().to_string(),
+            dir.path().display().to_string()
+        );
+        let (url, rx) = decide_capture(
+            r#"{"answers":{"verdict":{"type":"choice","choice":"safe","probabilities":{"safe":0.9,"risky":0.1},"confidence":0.9}},"usage":{"total_input_tokens":80,"total_output_tokens":0,"total_tokens":80}}"#,
+        )
+        .await;
+        let h = hermetic_handler_from_toml(&toml).with_decisions_url(url);
+        let mut input = decide_input(None, risk_question());
+        input.attach = vec![clip.display().to_string()];
+        input.image_resolution = Some(crate::decide::ImageResolution::Low);
+        h.decide(Parameters(input)).await.expect("decide succeeds");
+        let req = rx.await.unwrap();
+        assert!(req.contains("\"type\":\"audio\""), "{req}");
+        assert!(req.contains("\"mime_type\":\"audio/wav\""), "{req}");
+        assert!(!req.contains("resolution"), "audio takes no resolution: {req}");
+    }
+
+    fn gemini_decide_toml(dir: &std::path::Path) -> String {
+        let key = dir.join("gem-key");
+        std::fs::write(&key, "gem-secret\n").unwrap(); // test-only temp file, not the project
+        format!(
+            "[backends.gem]\nkind = \"gemini\"\napi_key_file = {:?}\n\n\
+             [casts.judge]\ndecision = \"gem/gemini-decision-1\"\n\n\
+             [server]\ncast = \"judge\"\nallow_paths = [{:?}]\n",
+            key.display().to_string(),
+            dir.display().to_string()
+        )
+    }
+
+    /// Files past the call's total are refused before any request leaves.
+    #[tokio::test]
+    async fn decide_attach_refuses_files_over_the_total() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut wav = b"RIFF\0\0\0\0WAVEfmt ".to_vec();
+        wav.resize(7 * 1024 * 1024, 0);
+        let (a, b) = (dir.path().join("a.wav"), dir.path().join("b.wav"));
+        std::fs::write(&a, &wav).unwrap(); // test-only temp file, not the project
+        std::fs::write(&b, &wav).unwrap(); // test-only temp file, not the project
+        let h = hermetic_handler_from_toml(&gemini_decide_toml(dir.path()))
+            .with_decisions_url("http://127.0.0.1:1/".into());
+        let mut input = decide_input(None, risk_question());
+        input.attach = vec![a.display().to_string(), b.display().to_string()];
+        let err = h.decide(Parameters(input)).await.expect_err("over the total");
+        assert!(err.message.contains("over the"), "{}", err.message);
+        assert!(err.message.contains("b.wav"), "{}", err.message);
+        assert!(err.message.contains("fewer or smaller"), "{}", err.message);
+    }
+
+    /// A single image over its 5 MB cap gets the image refusal, not the generic one.
+    #[tokio::test]
+    async fn decide_attach_names_the_image_cap() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let mut png = png_bytes();
+        png.resize(6 * 1024 * 1024, 0);
+        let img = dir.path().join("big.png");
+        std::fs::write(&img, &png).unwrap(); // test-only temp file, not the project
+        let h = hermetic_handler_from_toml(&gemini_decide_toml(dir.path()))
+            .with_decisions_url("http://127.0.0.1:1/".into());
+        let mut input = decide_input(None, risk_question());
+        input.attach = vec![img.display().to_string()];
+        let err = h.decide(Parameters(input)).await.expect_err("over the image cap");
+        assert!(err.message.contains("image cap"), "{}", err.message);
+    }
+
+    /// `attach` reads only inside the allowed set: a file outside it is refused with the
+    /// boundary named, and no request leaves.
+    #[tokio::test]
+    async fn decide_attach_refuses_a_file_outside_the_allowed_set() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let outside = tempfile::TempDir::new().unwrap();
+        let img = outside.path().join("secret.png");
+        std::fs::write(&img, png_bytes()).unwrap(); // test-only temp file, not the project
+        let h = hermetic_handler_from_toml(&gemini_decide_toml(dir.path()))
+            .with_decisions_url("http://127.0.0.1:1/".into());
+        let mut input = decide_input(None, risk_question());
+        input.attach = vec![img.display().to_string()];
+        let err = h.decide(Parameters(input)).await.expect_err("outside the set");
+        assert!(err.message.contains("outside"), "{}", err.message);
+    }
+
+    /// Jev reads text only: `attach` is refused before any file is read or any request
+    /// leaves, and the refusal names the Gemini fix.
+    #[tokio::test]
+    async fn decide_attach_is_refused_on_an_openrouter_decision_slot() {
+        let h = hermetic_handler_from_toml(DECIDE_CAST_TOML)
+            .with_decisions_url("http://127.0.0.1:1/".into());
+        let mut input = decide_input(None, risk_question());
+        input.attach = vec!["/does/not/exist.png".into()];
+        let err = h
+            .decide(Parameters(input))
+            .await
+            .expect_err("openrouter refuses images");
+        assert!(err.message.contains("gemini"), "{}", err.message);
+        assert!(!err.message.contains("could not be resolved"), "{}", err.message);
+    }
+
+    /// A text file is not an image: refused with where its text belongs.
+    #[tokio::test]
+    async fn decide_attach_refuses_a_text_file() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let note = dir.path().join("note.txt");
+        std::fs::write(&note, "hello").unwrap(); // test-only temp file, not the project
+        let key = dir.path().join("gem-key");
+        std::fs::write(&key, "gem-secret\n").unwrap(); // test-only temp file
+        let toml = format!(
+            "[backends.gem]\nkind = \"gemini\"\napi_key_file = {:?}\n\n\
+             [casts.judge]\ndecision = \"gem/gemini-decision-1\"\n\n\
+             [server]\ncast = \"judge\"\nallow_paths = [{:?}]\n",
+            key.display().to_string(),
+            dir.path().display().to_string()
+        );
+        let h = hermetic_handler_from_toml(&toml).with_decisions_url("http://127.0.0.1:1/".into());
+        let mut input = decide_input(None, risk_question());
+        input.attach = vec![note.display().to_string()];
+        let err = h.decide(Parameters(input)).await.expect_err("text refused");
+        assert!(err.message.contains("images"), "{}", err.message);
+        assert!(err.message.contains("audio"), "{}", err.message);
+        assert!(err.message.contains("the state"), "{}", err.message);
     }
 
     fn decide_input(cast: Option<&str>, questions: serde_json::Value) -> DecideInput {

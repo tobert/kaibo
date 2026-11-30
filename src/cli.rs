@@ -140,6 +140,9 @@ pub enum Command {
     /// Get a toolless second opinion: no codebase access, the model answers from your
     /// prompt (plus piped stdin and `--attach` files) and its own knowledge.
     Oneshot(OneshotArgs),
+    /// Ask typed questions about a state and print probabilities, not text. Takes image and
+    /// audio files with `--attach` on a Gemini decision cast.
+    Decide(DecideArgs),
     /// Research a question on the web and print a URL-cited report. Reads no project.
     Research(ResearchArgs),
     /// Investigate the codebase, then send that evidence to an offline synth model. A
@@ -513,6 +516,40 @@ pub struct OneshotArgs {
     pub backend: Option<String>,
 
     /// Emit a JSON envelope on stdout (answer + provenance + usage) instead of prose.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// `kaibo decide` — typed questions about a state, answered with probabilities and no
+/// text. Pick a cast whose `decision` slot is set with `--cast` (`kaibo config` lists
+/// them); the default cast is used when it has one.
+#[derive(Args, Debug)]
+pub struct DecideArgs {
+    /// What to decide about. A value that is a JSON object or array is sent as JSON;
+    /// anything else is sent as text. Text piped on stdin is appended after a blank line,
+    /// and then the whole state is text.
+    pub state: String,
+
+    /// The questions as one JSON object from your question id to
+    /// `{"type": "choice"|"score"|"noul", "instructions": "...", "criteria": ...}`, e.g.
+    /// `'{"v": {"type": "noul", "instructions": "The image shows an error dialog."}}'`.
+    /// `choice` takes `criteria` as an object from label to meaning (2 to 255 labels,
+    /// include `other`); `score` takes an array of 2 to 10 level names, lowest first;
+    /// `noul` takes none, except `true_description` and `false_description` on Gemini.
+    #[arg(long, value_name = "JSON")]
+    pub questions: String,
+
+    /// Image (png, jpeg, gif, webp) or audio (wav, mp3) file to send beside the state, a
+    /// path inside the allowed set. Only a Gemini decision cast takes files. Repeatable.
+    #[arg(long, value_name = "FILE", action = clap::ArgAction::Append)]
+    pub attach: Vec<String>,
+
+    /// How closely the model reads each attached image: `low` (256 tokens), `medium`
+    /// (529), `high` (1089, the default), or `ultra_high`. Audio ignores it.
+    #[arg(long, value_enum, value_name = "LEVEL")]
+    pub image_resolution: Option<crate::decide::ImageResolution>,
+
+    /// Emit a JSON envelope on stdout (answers + provenance + usage) instead of prose.
     #[arg(long)]
     pub json: bool,
 }
@@ -1346,7 +1383,7 @@ fn fold_stdin_context(prompt: &str, bytes: &[u8]) -> Result<String, SetupError> 
         Err(_) => Err(SetupError {
             kind: "usage",
             message: format!(
-                "oneshot reads TEXT context on stdin, but the piped input isn't valid UTF-8 \
+                "this command reads TEXT context on stdin, but the piped input isn't valid UTF-8 \
                  ({} bytes) — kaibo won't send the model a prompt about data it never got. \
                  Pipe text, or pass the file with --attach (an image needs a vision-capable cast).",
                 bytes.len()
@@ -1520,6 +1557,126 @@ async fn oneshot_inner(
             Ok(EXIT_OK)
         }
         Err(e) => Ok(fail_consultation(args.json, "oneshot", &cast.name, e)),
+    }
+}
+
+/// Run `kaibo decide` — typed questions answered with probabilities. Same stdout/stderr
+/// contract and exit taxonomy as oneshot: usage 2, setup 3, provider failure 4.
+pub async fn run_decide(common: CommonArgs, args: DecideArgs) -> i32 {
+    init_cli_logging();
+    let config = match load_config(&common) {
+        Ok(c) => c,
+        Err(e) => {
+            return fail_preflight(
+                args.json,
+                "config",
+                format!("config error: {e:#}"),
+                EXIT_USAGE,
+            )
+        }
+    };
+    let resolver = match Resolver::from_config(Arc::new(config)) {
+        Ok(r) => r,
+        Err(e) => return fail_preflight(args.json, "setup", format!("{e:#}"), EXIT_SETUP),
+    };
+    match decide_inner(&common, &args, &resolver).await {
+        Ok(code) => code,
+        Err(SetupError {
+            kind,
+            message,
+            code,
+        }) => fail_preflight(args.json, kind, message, code),
+    }
+}
+
+/// Read `--state` as JSON when it is an object or array, else as text.
+fn decide_state(state: &str) -> serde_json::Value {
+    match serde_json::from_str::<serde_json::Value>(state) {
+        Ok(v @ (serde_json::Value::Object(_) | serde_json::Value::Array(_))) => v,
+        _ => serde_json::Value::String(state.to_string()),
+    }
+}
+
+async fn decide_inner(
+    common: &CommonArgs,
+    args: &DecideArgs,
+    resolver: &Resolver,
+) -> Result<i32, SetupError> {
+    let questions = serde_json::from_str(&args.questions).map_err(|e| SetupError {
+        kind: "usage",
+        message: format!(
+            "`--questions` is not a valid question map: {e}. Pass one JSON object from \
+             question id to `{{\"type\": \"noul\", \"instructions\": \"...\"}}`; \
+             `kaibo decide --help` shows the shapes."
+        ),
+        code: EXIT_USAGE,
+    })?;
+    let state = prompt_with_stdin(&args.state)?;
+    let state = if state == args.state {
+        decide_state(&state)
+    } else {
+        // Text was piped in beside the argument, so the whole state is text.
+        serde_json::Value::String(state)
+    };
+    let prepared = resolver
+        .prepare_decide(
+            crate::server::DecideCall {
+                state,
+                questions,
+                attach: args.attach.clone(),
+                image_resolution: args.image_resolution,
+                cast: common.cast.clone(),
+            },
+            None,
+        )
+        .await
+        .map_err(|e| {
+            if e.setup {
+                SetupError::setup(e.into_mcp())
+            } else {
+                SetupError::usage(e.into_mcp())
+            }
+        })?;
+    match prepared.client.decide(&prepared.request).await {
+        Ok(resp) => {
+            if args.json {
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "answers": resp.answers,
+                        "cast": prepared.cast,
+                        "model": resp.model,
+                        "usage": {
+                            "input_tokens": resp.usage.input_tokens,
+                            "output_tokens": resp.usage.output_tokens,
+                            "cost": resp.usage.cost,
+                        },
+                    })
+                );
+            } else {
+                match crate::server::render_decision(&prepared.cast, &resp) {
+                    Ok(text) => println!("{text}"),
+                    Err(e) => {
+                        return Ok(fail_preflight(
+                            false,
+                            "setup",
+                            format!("the answers could not be printed: {e}"),
+                            EXIT_SETUP,
+                        ))
+                    }
+                }
+            }
+            Ok(EXIT_OK)
+        }
+        Err(e) => {
+            let text = crate::server::decision_failure(&prepared.cast, &prepared.model, &e);
+            if args.json {
+                println!("{}", error_envelope("decision_failure", &text));
+            } else {
+                eprintln!("kaibo: {text}");
+            }
+            Ok(EXIT_CONSULT_FAILURE)
+        }
     }
 }
 
@@ -3859,6 +4016,51 @@ mod tests {
     }
 
     // --- stage 2 subcommands -------------------------------------------------
+
+    #[test]
+    fn decide_subcommand_parses_questions_attach_and_resolution() {
+        let cli = Cli::parse_from([
+            "kaibo",
+            "--cast",
+            "gemini-judge",
+            "decide",
+            "the page",
+            "--questions",
+            r#"{"v":{"type":"noul","instructions":"x"}}"#,
+            "--attach",
+            "a.png",
+            "--attach",
+            "b.wav",
+            "--image-resolution",
+            "ultra_high",
+            "--json",
+        ]);
+        assert_eq!(cli.common.cast.as_deref(), Some("gemini-judge"));
+        match cli.command {
+            Some(Command::Decide(d)) => {
+                assert_eq!(d.state, "the page");
+                assert_eq!(d.attach, vec!["a.png", "b.wav"]);
+                assert_eq!(
+                    d.image_resolution,
+                    Some(crate::decide::ImageResolution::UltraHigh)
+                );
+                assert!(d.json);
+            }
+            other => panic!("expected decide, got {other:?}"),
+        }
+        // `--questions` is required: a decision with no question is not a command.
+        assert!(Cli::try_parse_from(["kaibo", "decide", "s"]).is_err());
+    }
+
+    #[test]
+    fn decide_state_is_json_only_for_an_object_or_array() {
+        assert_eq!(decide_state(r#"{"a":1}"#), serde_json::json!({"a": 1}));
+        assert_eq!(decide_state("[1,2]"), serde_json::json!([1, 2]));
+        // A bare number, `true`, or a quoted string stays the text the caller typed.
+        assert_eq!(decide_state("42"), serde_json::json!("42"));
+        assert_eq!(decide_state("true"), serde_json::json!("true"));
+        assert_eq!(decide_state("git push"), serde_json::json!("git push"));
+    }
 
     #[test]
     fn oneshot_research_kaish_batch_subcommands_route() {

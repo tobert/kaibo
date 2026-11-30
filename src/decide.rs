@@ -246,11 +246,109 @@ impl Question {
     }
 }
 
+/// How many tokens Gemini spends on each image. Probed 2026-11-29 on a 64 px PNG:
+/// `low` 256, `medium` 529, `high` 1089 (the provider's default), and `ultra_high` is
+/// also accepted. Higher reads finer detail and small text, and costs more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema, clap::ValueEnum)]
+#[serde(rename_all = "snake_case")]
+#[value(rename_all = "snake_case")]
+pub enum ImageResolution {
+    Low,
+    Medium,
+    High,
+    UltraHigh,
+}
+
+/// Which typed `input` part a file becomes on the Gemini wire.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Image,
+    Audio,
+}
+
+impl MediaKind {
+    fn wire_type(self) -> &'static str {
+        match self {
+            Self::Image => "image",
+            Self::Audio => "audio",
+        }
+    }
+}
+
+/// One file sent beside the state: its kind, its sniffed mime, and its bytes as base64.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaPart {
+    pub kind: MediaKind,
+    pub mime: String,
+    pub data_b64: String,
+    /// Images only; `None` leaves the provider's default (`high`). Audio has no
+    /// resolution and ignores it.
+    pub resolution: Option<ImageResolution>,
+}
+
+/// Per-file cap on an audio attachment's raw bytes. Gemini limits one inline request to
+/// 20 MB, and base64 adds a third, so one file and the whole call stay well under it.
+pub const MAX_AUDIO_BYTES: usize = 10 * 1024 * 1024;
+
+/// Cap on the raw bytes of every attached file in one `decide` call.
+pub const MAX_MEDIA_TOTAL_BYTES: usize = 12 * 1024 * 1024;
+
+/// Turn one file's bytes into a [`MediaPart`], by content and never by extension: an
+/// image magic number makes an image, a WAVE or MP3 header makes audio, and anything
+/// else is refused with where its text belongs. `path` is the caller's own label.
+pub fn classify_media(
+    path: &str,
+    bytes: &[u8],
+    resolution: Option<ImageResolution>,
+) -> Result<MediaPart, String> {
+    use base64::Engine;
+    let b64 = || base64::engine::general_purpose::STANDARD.encode(bytes);
+    if let Some(mime) = crate::view_image::sniff_mime(bytes) {
+        let cap = crate::attach::DEFAULT_MAX_IMAGE_BYTES;
+        if bytes.len() > cap {
+            return Err(format!(
+                "image `{path}` is {} bytes, over the {cap}-byte image cap. kaibo sends \
+                 image bytes whole and never resizes them; attach a smaller image.",
+                bytes.len()
+            ));
+        }
+        return Ok(MediaPart {
+            kind: MediaKind::Image,
+            mime: mime.to_string(),
+            data_b64: b64(),
+            resolution,
+        });
+    }
+    match crate::upload::sniff_media(bytes) {
+        Ok(ext) if ext.is_audio() => {
+            if bytes.len() > MAX_AUDIO_BYTES {
+                return Err(format!(
+                    "audio `{path}` is {} bytes, over the {MAX_AUDIO_BYTES}-byte audio cap. \
+                     Attach a shorter clip, or re-encode it as mp3.",
+                    bytes.len()
+                ));
+            }
+            Ok(MediaPart {
+                kind: MediaKind::Audio,
+                mime: ext.mime().to_string(),
+                data_b64: b64(),
+                resolution: None,
+            })
+        }
+        _ => Err(format!(
+            "`decide` takes attached images (png, jpeg, gif, webp) and audio (wav, mp3), and \
+             `{path}` is neither (an empty file lands here too). Put text in the state, or \
+             convert the file first."
+        )),
+    }
+}
+
 /// A validated request: state plus questions, for one model, on one wire.
 #[derive(Debug, Clone)]
 pub struct DecisionRequest {
     model: String,
     state: serde_json::Value,
+    media: Vec<MediaPart>,
     questions: BTreeMap<String, Question>,
     provider: Option<ProviderPrefs>,
     wire: DecisionsWire,
@@ -292,10 +390,29 @@ impl DecisionRequest {
         Ok(Self {
             model: model.into(),
             state,
+            media: Vec::new(),
             questions,
             provider: None,
             wire,
         })
+    }
+
+    /// Whether this request's wire takes images and audio. Callers check it before
+    /// reading files.
+    pub fn accepts_media(&self) -> bool {
+        self.wire == DecisionsWire::Gemini
+    }
+
+    /// Send `media` beside the state. Only the Gemini wire takes it (probed 2026-11-29:
+    /// `input` becomes a list of `{"type": "text"}`, `{"type": "image"}`, and
+    /// `{"type": "audio"}` parts), so OpenRouter's text-only Jev refuses it here, before
+    /// any request leaves.
+    pub fn with_media(mut self, media: Vec<MediaPart>) -> Result<Self, DecideError> {
+        if !media.is_empty() && !self.accepts_media() {
+            return Err(DecideError::MediaUnsupported);
+        }
+        self.media = media;
+        Ok(self)
     }
 
     pub fn wire(&self) -> DecisionsWire {
@@ -322,6 +439,25 @@ impl DecisionRequest {
                 let input = match &self.state {
                     serde_json::Value::String(s) => s.clone(),
                     other => serde_json::to_string_pretty(other).unwrap_or_default(),
+                };
+                // Text alone stays a plain string. With images, `input` is a list of typed
+                // parts: the state as one text part, then each file in the order given.
+                let input = if self.media.is_empty() {
+                    serde_json::Value::String(input)
+                } else {
+                    let mut parts = vec![serde_json::json!({"type": "text", "text": input})];
+                    parts.extend(self.media.iter().map(|m| {
+                        let mut part = serde_json::json!({
+                            "type": m.kind.wire_type(),
+                            "data": m.data_b64,
+                            "mime_type": m.mime,
+                        });
+                        if let (MediaKind::Image, Some(r)) = (m.kind, m.resolution) {
+                            part["resolution"] = serde_json::json!(r);
+                        }
+                        part
+                    }));
+                    serde_json::Value::Array(parts)
                 };
                 serde_json::json!({
                     "model": self.model,
@@ -523,6 +659,8 @@ fn kind_of(a: &Answer) -> &'static str {
 pub enum DecideError {
     #[error("no questions: send at least one question under `questions`, as an object from question id to {{type, instructions, criteria}}")]
     NoQuestions,
+    #[error("this cast's decision model reads text only, so it cannot take attached images or audio. Name a cast whose `decision` slot is on a `gemini` backend, or describe the file in the state")]
+    MediaUnsupported,
     #[error("question {id:?} is invalid: {why}")]
     InvalidQuestion { id: String, why: String },
     /// The provider refused or failed the request. `message` is its own text, verbatim.
@@ -556,6 +694,7 @@ impl DecideError {
             Self::NoQuestions | Self::InvalidQuestion { .. } => {
                 "Fix the question and send it again."
             }
+            Self::MediaUnsupported => "Name a Gemini decision cast, or send the state without files.",
         }
     }
 }
@@ -966,6 +1105,137 @@ mod tests {
                 .unwrap()
                 .body();
         assert_eq!(text_state["input"], "plain text");
+    }
+
+    #[test]
+    fn a_gemini_request_with_images_sends_typed_input_parts() {
+        let q = choice(opts(&[("a", "first"), ("b", "second")]));
+        let body = DecisionRequest::new_for(
+            DecisionsWire::Gemini,
+            "gemini-decision-1",
+            "is it a circle".into(),
+            qs("v", q),
+        )
+        .unwrap()
+        .with_media(vec![MediaPart {
+            kind: MediaKind::Image,
+            mime: "image/png".into(),
+            data_b64: "AAAA".into(),
+            resolution: Some(ImageResolution::UltraHigh),
+        }, MediaPart {
+            kind: MediaKind::Image,
+            mime: "image/jpeg".into(),
+            data_b64: "BBBB".into(),
+            resolution: None,
+        }])
+        .unwrap()
+        .body();
+        assert_eq!(
+            body["input"],
+            serde_json::json!([
+                {"type": "text", "text": "is it a circle"},
+                {"type": "image", "data": "AAAA", "mime_type": "image/png",
+                 "resolution": "ultra_high"},
+                {"type": "image", "data": "BBBB", "mime_type": "image/jpeg"}
+            ])
+        );
+    }
+
+    #[test]
+    fn openrouter_refuses_media_before_a_request_leaves() {
+        let q = choice(opts(&[("a", "first"), ("b", "second")]));
+        let img = vec![MediaPart {
+            kind: MediaKind::Image,
+            mime: "image/png".into(),
+            data_b64: "AAAA".into(),
+            resolution: None,
+        }];
+        let err = DecisionRequest::new("m", "s".into(), qs("v", q.clone()))
+            .unwrap()
+            .with_media(img)
+            .unwrap_err();
+        assert!(matches!(err, DecideError::MediaUnsupported), "{err}");
+        assert!(err.to_string().contains("gemini"), "{err}");
+        // No images is not an error on either wire.
+        assert!(DecisionRequest::new("m", "s".into(), qs("v", q))
+            .unwrap()
+            .with_media(vec![])
+            .is_ok());
+    }
+
+    fn wav_bytes(extra: usize) -> Vec<u8> {
+        let mut v = b"RIFF".to_vec();
+        v.extend_from_slice(&[0, 0, 0, 0]);
+        v.extend_from_slice(b"WAVEfmt ");
+        v.extend(std::iter::repeat_n(0u8, extra));
+        v
+    }
+
+    #[test]
+    fn classify_media_reads_the_content_not_the_name() {
+        let wav = classify_media("clip.png", &wav_bytes(8), Some(ImageResolution::Low)).unwrap();
+        assert_eq!((wav.kind, wav.mime.as_str()), (MediaKind::Audio, "audio/wav"));
+        assert_eq!(wav.resolution, None, "audio carries no resolution");
+        let mp3 = classify_media("a.txt", &[0xFF, 0xFB, 0x90, 0x00], None).unwrap();
+        assert_eq!((mp3.kind, mp3.mime.as_str()), (MediaKind::Audio, "audio/mpeg"));
+        let png = classify_media(
+            "a.wav",
+            &[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 1],
+            Some(ImageResolution::Low),
+        )
+        .unwrap();
+        assert_eq!((png.kind, png.mime.as_str()), (MediaKind::Image, "image/png"));
+        assert_eq!(png.resolution, Some(ImageResolution::Low));
+    }
+
+    #[test]
+    fn classify_media_knows_jpeg_gif_and_webp_and_caps_images() {
+        let jpeg = classify_media("a", &[0xFF, 0xD8, 0xFF, 0xE0, 1], None).unwrap();
+        assert_eq!((jpeg.kind, jpeg.mime.as_str()), (MediaKind::Image, "image/jpeg"));
+        let gif = classify_media("a", b"GIF89a\x01\x00", None).unwrap();
+        assert_eq!(gif.mime, "image/gif");
+        let mut webp = b"RIFF\0\0\0\0WEBPVP8 ".to_vec();
+        webp.extend_from_slice(&[0u8; 8]);
+        let webp = classify_media("a.wav", &webp, None).unwrap();
+        assert_eq!((webp.kind, webp.mime.as_str()), (MediaKind::Image, "image/webp"));
+        let mut big = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        big.resize(crate::attach::DEFAULT_MAX_IMAGE_BYTES + 1, 0);
+        let err = classify_media("big.png", &big, None).unwrap_err();
+        assert!(err.contains("image cap") && err.contains("smaller image"), "{err}");
+        let empty = classify_media("empty.bin", &[], None).unwrap_err();
+        assert!(empty.contains("empty file"), "{empty}");
+    }
+
+    #[test]
+    fn classify_media_refuses_text_and_oversize_audio() {
+        let text = classify_media("note.txt", b"hello", None).unwrap_err();
+        assert!(text.contains("the state") && text.contains("note.txt"), "{text}");
+        let big = classify_media("big.wav", &wav_bytes(MAX_AUDIO_BYTES), None).unwrap_err();
+        assert!(big.contains("audio cap") && big.contains("mp3"), "{big}");
+    }
+
+    #[test]
+    fn an_audio_part_goes_on_the_wire_without_a_resolution() {
+        let q = choice(opts(&[("a", "first"), ("b", "second")]));
+        let body = DecisionRequest::new_for(
+            DecisionsWire::Gemini,
+            "gemini-decision-1",
+            "listen".into(),
+            qs("v", q),
+        )
+        .unwrap()
+        .with_media(vec![MediaPart {
+            kind: MediaKind::Audio,
+            mime: "audio/wav".into(),
+            data_b64: "CCCC".into(),
+            resolution: Some(ImageResolution::High),
+        }])
+        .unwrap()
+        .body();
+        assert_eq!(
+            body["input"][1],
+            serde_json::json!({"type": "audio", "data": "CCCC", "mime_type": "audio/wav"})
+        );
     }
 
     /// The reply recorded from the live Gemini probe of 2026-11-12, one of each kind.
