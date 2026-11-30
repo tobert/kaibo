@@ -16,6 +16,7 @@ record. Each later release appends a new section at the top.
 ## [Unreleased]
 
 ### Added
+- `kaibo decide --ask`, `--choice`, and `--score` build questions from flags, `--print-questions` prints the `--questions` JSON they expand to, and `state` is optional with `--attach`.
 - `kaibo decide` asks typed questions about a state from the command line, with `--attach` and `--image-resolution`; exit codes match `oneshot`.
 - `decide` takes image (png, jpeg, gif, webp) and audio (wav, mp3) files in `attach` on a Gemini decision cast, with `image_resolution` (`low` to `ultra_high`); OpenRouter's Jev refuses them.
 - `kaibo serve --connect[=auto|required]` (`--connect=off` and `--no-connect` turn it off) forwards a stdio host to a running daemon on the Unix socket, so hosts that cannot dial a socket share one kaibo; also `[server.http] connect`, `KAIBO_CONNECT`, `--no-connect`.

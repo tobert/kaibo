@@ -261,7 +261,7 @@ human at a terminal can drive kaibo directly:
 |---|---|
 | `consult` | `kaibo consult "question" [--cast … --attach … --session … --web --json]` |
 | `oneshot` | `kaibo oneshot "prompt" [--attach … --json]` (context also via stdin: `oneshot "review this" < diff.txt`) |
-| `decide` | `kaibo decide "state" --questions '{…}' [--attach … --image-resolution … --json]` |
+| `decide` | `kaibo decide ["state"] --ask "claim" [--choice "Q \| a, b" --score "Q \| lo, hi" --questions '{…}' --print-questions --attach … --image-resolution … --json]` |
 | `research` | `kaibo research "question" [--context … --cast … --json]` |
 | `deliberate` | `kaibo deliberate "question" [--cast … --attach … --dossier … --web --json]` |
 | `run_kaish` | `kaibo kaish -c 'script'` |

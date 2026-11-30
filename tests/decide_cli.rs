@@ -163,7 +163,12 @@ fn json_prints_one_envelope() {
     let (base, _rx) = serve_once(ANSWER);
     config(home.path(), &base, &key);
 
-    let run = decide(work.path(), home.path(), &["s", "--questions", NOUL, "--json"], None);
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["s", "--questions", NOUL, "--json"],
+        None,
+    );
     assert_eq!(run.code, 0, "stderr: {}", run.stderr);
     let v: serde_json::Value = serde_json::from_str(run.stdout.trim()).expect("one JSON value");
     assert_eq!(v["cast"], "judge");
@@ -219,7 +224,11 @@ fn a_file_outside_the_allowed_set_exits_3() {
 fn a_missing_key_exits_3() {
     let home = tempdir().unwrap();
     let work = tempdir().unwrap();
-    config(home.path(), "http://127.0.0.1:1", &home.path().join("no-such-key"));
+    config(
+        home.path(),
+        "http://127.0.0.1:1",
+        &home.path().join("no-such-key"),
+    );
 
     let run = decide(work.path(), home.path(), &["s", "--questions", NOUL], None);
     assert_eq!(run.code, 3, "stdout: {} stderr: {}", run.stdout, run.stderr);
@@ -234,7 +243,105 @@ fn malformed_questions_exit_2() {
     std::fs::write(&key, "k\n").unwrap(); // test-only temp file
     config(home.path(), "http://127.0.0.1:1", &key);
 
-    let run = decide(work.path(), home.path(), &["s", "--questions", "{nope"], None);
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["s", "--questions", "{nope"],
+        None,
+    );
     assert_eq!(run.code, 2, "stderr: {}", run.stderr);
     assert!(run.stderr.contains("question"), "{}", run.stderr);
+}
+
+/// `--print-questions` prints the JSON the flags expand to and exits 0, with no config
+/// and no key: the flags are literal, so `--choice` labels are sent as typed.
+#[test]
+fn print_questions_shows_the_expansion_without_a_key() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let run = decide(
+        work.path(),
+        home.path(),
+        &[
+            "--print-questions",
+            "--ask",
+            "The image shows an error dialog.",
+            "--choice",
+            "Which app? | terminal, browser, other",
+            "--score",
+            "How severe? | none, low, high",
+        ],
+        None,
+    );
+    assert_eq!(run.code, 0, "stderr: {}", run.stderr);
+    let v: serde_json::Value = serde_json::from_str(&run.stdout).expect("stdout is JSON");
+    assert_eq!(v["ask1"]["type"], "noul");
+    assert_eq!(
+        v["ask1"]["instructions"],
+        "The image shows an error dialog."
+    );
+    assert_eq!(v["choice1"]["criteria"]["browser"], "browser");
+    assert!(v["choice1"]["criteria"].get("other").is_some());
+    assert_eq!(
+        v["choice1"]["criteria"].as_object().unwrap().len(),
+        3,
+        "no label added"
+    );
+    assert_eq!(
+        v["score1"]["criteria"],
+        serde_json::json!(["none", "low", "high"])
+    );
+}
+
+/// A flag question that reuses a `--questions` id is refused, not silently replaced.
+#[test]
+fn a_repeated_question_id_exits_2() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let run = decide(
+        work.path(),
+        home.path(),
+        &[
+            "--print-questions",
+            "--ask",
+            "x",
+            "--questions",
+            r#"{"ask1":{"type":"noul","instructions":"y"}}"#,
+        ],
+        None,
+    );
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("ask1"), "{}", run.stderr);
+}
+
+/// A `--choice` with no `|` is a usage error that shows the shape.
+#[test]
+fn a_choice_without_labels_exits_2() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["--print-questions", "--choice", "Which app?"],
+        None,
+    );
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("QUESTION | item"), "{}", run.stderr);
+}
+
+/// No question flag at all is a usage error, and so is no state with no file.
+#[test]
+fn no_questions_or_no_state_exits_2() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let run = decide(work.path(), home.path(), &["s"], None);
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("no questions"), "{}", run.stderr);
+
+    let key = home.path().join("key");
+    std::fs::write(&key, "k\n").unwrap(); // test-only temp file
+    config(home.path(), "http://127.0.0.1:1", &key);
+    let run = decide(work.path(), home.path(), &["--ask", "x"], None);
+    assert_eq!(run.code, 2, "stderr: {}", run.stderr);
+    assert!(run.stderr.contains("no state"), "{}", run.stderr);
 }
