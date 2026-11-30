@@ -78,7 +78,7 @@ jobs:
       # on every run and made the arm64 leg's cold start painfully slow.
       - name: Install cargo-zigbuild
         if: endsWith(matrix.target, '-linux-musl')
-        uses: taiki-e/install-action@75a7c0f87bd666af3cdb75c5b9e9d03ab6044e6f # v2.90.6
+        uses: taiki-e/install-action@fe3acb53a98b62c772db35de75ce0e4595e7ca8c # v2.90.8
         with:
           tool: cargo-zigbuild
 
@@ -188,7 +188,7 @@ jobs:
           merge-multiple: true
 
       - name: SBOM (syft over Cargo.lock)
-        uses: anchore/sbom-action@66cbf4bc1f1c0d2edc94016e65bc221b6bb0ad6c # v0.24.3
+        uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56 # v0.24.4
         with:
           file: Cargo.lock
           format: spdx-json
@@ -205,7 +205,7 @@ jobs:
         run: sha256sum kaibo-*.tar.gz kaibo-*.zip kaibo-*-sbom.spdx.json > checksums.txt
 
       - name: Install cosign
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Keyless: the signature binds to this workflow run's OIDC identity (repo,
       # workflow path, tag ref) via a short-lived Fulcio certificate, recorded in
@@ -349,7 +349,7 @@ jobs:
 
       - name: Install cosign
         if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-        uses: sigstore/cosign-installer@756fe2d284c7292c4e9b62c8a28f1e5629c59532 # v4.1.3
+        uses: sigstore/cosign-installer@881c63bd87e38389154debd8331404ce7ca8a3ab # v4.1.4
 
       # Same keyless machinery as the blob signing above, aimed at the manifest
       # digest — the signature covers every tag later pointed at it.
