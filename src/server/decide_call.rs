@@ -1,7 +1,5 @@
-//! `decide` preparation shared by the MCP tool and `kaibo decide`: pick the cast and its
-//! `decision` slot, validate the questions, read and classify any attached files through
-//! the contained VFS, resolve the key, and build the client. Both front doors then send
-//! one request and render the answer with the functions below, so they cannot drift.
+//! `decide` preparation shared by the MCP tool and `kaibo decide`, so the two front doors
+//! cannot drift: pick the cast, validate, read attached files, build the client, render.
 
 use rmcp::ErrorData as McpError;
 
@@ -21,10 +19,8 @@ pub struct DecideCall {
     pub cast: Option<String>,
 }
 
-/// Why a call was refused before any request left, tagged by who can fix it: `usage` is
-/// the caller's request (a bad cast, question, or file kind), `setup` is the environment
-/// or boundary (a path outside the allowed set, a missing key). The CLI maps them to exit
-/// 2 and 3; the MCP tool carries the same message either way.
+/// Why a call was refused before any request left. `setup` (a path outside the allowed
+/// set, a missing key) is exit 3 in the CLI; otherwise it is a usage error, exit 2.
 pub struct PrepareError {
     pub setup: bool,
     pub error: McpError,

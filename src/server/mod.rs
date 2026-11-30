@@ -6474,8 +6474,7 @@ mod tests {
         assert!(!req.contains("\"state\""), "{req}");
     }
 
-    /// `attach` on a Gemini decision cast reads the file inside the allowed set and sends
-    /// it as a typed image part after the state text, with the chosen `resolution`.
+    /// An attached image rides as a typed part after the state text, with its resolution.
     #[tokio::test]
     async fn decide_attach_sends_an_image_part_on_the_gemini_wire() {
         let dir = tempfile::TempDir::new().unwrap();
@@ -6551,8 +6550,7 @@ mod tests {
         )
     }
 
-    /// Files that together pass the per-file caps but not the call's total are refused
-    /// before any request leaves, naming the file where the total was crossed.
+    /// Files past the call's total are refused before any request leaves.
     #[tokio::test]
     async fn decide_attach_refuses_files_over_the_total() {
         let dir = tempfile::TempDir::new().unwrap();

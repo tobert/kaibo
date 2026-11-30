@@ -237,16 +237,10 @@ impl super::Resolver {
             .collect()
     }
 
-    /// Read the named files through the contained, read-only VFS, with no opinion on what
-    /// they hold. Returns each file's bytes beside the path the caller typed. Every check
-    /// of [`resolve_attachments`](Self::resolve_attachments) applies (count, containment,
-    /// regular file, cumulative budget); `max_file_bytes` is the per-file ceiling, checked
-    /// from metadata before a byte is read, and again on the bytes read, so a file that
-    /// grows between the stat and the read is refused rather than truncated.
-    ///
-    /// **The read goes through the read-only kaish VFS**, rooted at the file's containing
-    /// tree, so a path swapped for an out-of-tree symlink after the check is refused at the
-    /// mount (see [`resolve_attachments`](Self::resolve_attachments)).
+    /// Read the named files through the read-only VFS and return each one's bytes beside
+    /// the path the caller typed. Same checks as
+    /// [`resolve_attachments`](Self::resolve_attachments); `max_file_bytes` is the
+    /// per-file ceiling, checked from metadata and again on the bytes read.
     pub(crate) async fn read_contained(
         &self,
         paths: &[String],
@@ -254,8 +248,7 @@ impl super::Resolver {
     ) -> Result<Vec<(String, Vec<u8>)>, McpError> {
         use crate::attach::{check_attachment_bounds, DEFAULT_MAX_ATTACHMENTS, DEFAULT_MAX_TOTAL_BYTES};
         let read_ceiling = max_file_bytes;
-        // Fail fast on count *before* canonicalizing the whole list (a stray glob could
-        // name thousands).
+        // Check the count before canonicalizing the list.
         check_attachment_bounds(
             paths.len(),
             0,
@@ -337,12 +330,8 @@ impl super::Resolver {
                     })?;
                 workers.insert(tree.clone(), worker);
             }
-            // Cap the read one byte past the largest a single file may legally be — the
-            // caller's `max_file_bytes`. The stat above
-            // fed the *batch* budget; this bounds the *per-file* read so a stat-then-read
-            // swap can't slurp a raced-huge file into memory. An over-cap file comes back
-            // truncated at cap+1 and `classify` refuses it loudly by length, exactly as it
-            // would refuse an honest over-cap file — same outcome, no OOM window.
+            // Read one byte past `max_file_bytes`: a file swapped in after the stat
+            // cannot fill memory, and an over-cap file is refused by length.
             let read_cap = max_file_bytes as u64 + 1;
             let bytes = workers[&tree]
                 .read_file_capped(canon.clone(), read_cap)
