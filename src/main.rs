@@ -269,6 +269,13 @@ async fn serve(common: CommonArgs, gates: ServeGates) -> Result<()> {
     // A server that serves the socket never connects to one.
     if !config.http.enabled && config.http.connect != kaibo::config::ConnectMode::Off {
         if let Some(result) = forward_to_daemon(&config).await {
+            // Leave at once on a failure. Returning would drop the runtime first, and the
+            // runtime waits for the blocking read of stdin, which ends only when the host
+            // closes it: a bridge whose daemon died would then hang with its error unprinted.
+            if let Err(e) = &result {
+                eprintln!("Error: {e:?}");
+                std::process::exit(1);
+            }
             return result;
         }
     }
