@@ -15,6 +15,9 @@ record. Each later release appends a new section at the top.
 
 ## [Unreleased]
 
+### Changed
+- Moves to kaish 0.20.0: bare `echo` prints a newline, `sort -k` refuses the `M`, `h`, `d`, `i`, and `R` modifiers, and `awk` reads every file operand.
+
 ### Added
 - `kaibo decide --ask`, `--choice`, and `--score` build questions from flags, `--print-questions` prints the `--questions` JSON they expand to, and `state` is optional with `--attach`.
 - `kaibo decide` asks typed questions about a state from the command line, with `--attach` and `--image-resolution`; exit codes match `oneshot`.
