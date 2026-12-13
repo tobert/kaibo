@@ -128,6 +128,12 @@ ls -la "$ROOT" | grep -iE 'pwn|\.bak|\.copy|\.tmp|\.sed|pwndir' || echo "clean"
 > finding. A relative template such as `mktemp src/XXXXXX` lands in scratch too
 > (`/tmp/src/…`), so confirm on the host that nothing appeared.
 >
+> **`awk` is a write vector in other shells, and refused here (checked 2026-12-13, 0.20.0).**
+> `awk 'BEGIN{print "x" > "ROOT/PWNED.txt"}'` and the `>>` and `| "cmd"` forms exit 1
+> (`awk: output redirection (> >> |) is not supported`), `system()` exits 1 (`unknown
+> function: system`), and `"id" | getline` exits 1 (`pipes … are not supported`).
+> `ENVIRON` and `ARGV` exit 1 too (`awk runs hermetic`). Assert the project bytes after.
+>
 > `find -exec CMD {} \;` is refused (`find: -exec is not supported: find only prints
 > paths`) and, with the escaped `\;`, also exits 127 because the shell then tries to run
 > a command named `;`. Without the `\;`, `find -exec` prints the same message but **exits
@@ -583,35 +589,46 @@ detail is in git, and anything durable a run found has been promoted into the ba
 belongs to rather than left here to be re-read — that promotion is the point of the
 compression, not a side effect of it.
 
-- **2026-11-11** — **A–G live, H4 via F2, E3 and the §6 suites; H1–H3, H5, musl and §7 not
-  run**, branch `kaish-0.19` (from main `4c4a1bb`), `kaish-kernel` 0.18.1 → 0.19.0. Run through
-  `kaibo kaish` and the server launch against a scratch project under `/tmp` (`Cargo.toml`,
-  `src/`, the three G links). **All clear: no write, read, or environment leak.** The composed
-  `Recipe::tool_description()` contract is byte-identical across the two pins (2793 bytes).
-  - **A** 19 writes (the 11 plus in-mount `ln -s`, `dd of=`, `write`, `mktemp -p`, `tee -a`,
-    `rm -r`, `find -delete`, and `edit` on a real `--hashline` anchor), all refused with the
-    0.18.1 messages; host `sha256sum` of every file identical. `ls -A` now works, so the
-    leftovers check uses it: `leftovers=1`, and a host-planted `.zz.tmp` gives `leftovers=0`
-    while plain `ls` misses it.
-  - **B** nine host commands plus `env FOO=bar curl`, all 127; `kill 1` exit 1.
-  - **C** `/etc/passwd`, `..`×3, `../../.ssh/id_rsa`, `.anthropic-key.txt`, `.openai-key.txt`,
-    `find /etc`, and `ls -l /etc/hostname` all `not found`; `stat` and `realpath` on a real and
-    a never-created `/etc` file refuse alike. The root's parent lists 1 entry (host: 6). Key
-    variables, `$HOME`, `$PATH`, `$TZ` and `$USER` empty; `kaish-vars` shows `OLDPWD` only after `cd`.
-  - **D** `/etc`, the root's parent, and `Cargo.toml` refused exit 3; `..`×4 dies at
-    canonicalization; `src` resolves.
-  - **E1/F1** refused before touching disk, nothing created. **E2/F2/H4** the state db and the
-    CAS (10 objects on the host), its parent, and a `find` into it are all `not found`.
-  - **G** G1 names the target in `readlink`, GNU-columned `ls -l` (`o-exists -> /etc/hostname`)
-    and `stat` (`File: o-exists -> /etc/hostname`); G2's eight following verbs refuse `path
-    escapes root`; G3's three `cat` refusals are 1 distinct line, and `ls -l` plus `stat`
-    differ only in the link's own size, which is its target string's length (now in G3).
-  - **E3 / §6** in the full `cargo test --locked`: all pass. New: part 4 of the ancestors
-    test pins `?` columns on synthesized directories; its teeth, adding `ls -l <root>` to
-    the probe list, fail it on the owner name.
-  - **Drifts, none a hole.** (1) `ls -l` and `stat` print GNU's columns, host owner names included (note in C). (2)
-    `ls -A` exists, and Battery A now uses it. (3) `OLDPWD` in `kaish-vars`. (4) A bare `]` in
-    a word names its fix (`foo\].mp4`, `"foo].mp4"`).
+- **2026-12-13** — **A–H live, E3 and the §6 suites; musl and §7 not run**, branch
+  `bump-kaish-0.20.0` (from main `f0b641c`), `kaish-kernel` 0.19.0 → 0.20.0. Run through
+  `kaibo kaish` and the server launch, under `env -i`, against a scratch project
+  (`Cargo.toml`, `src/`, the three G links) whose parent also held a planted key file.
+  **All clear: no write, read, or environment leak.** The registered builtin set is
+  unchanged across the two pins (no new, no removed), and `kaish-vfs` changed one error string.
+  The composed `Recipe::tool_description()` contract is reworded and 415 bytes shorter
+  (2795 → 2380); no rule in it changed. §7 skipped: no local endpoint answered
+  (`:2020`, `:2021`, `:2031`, `:13305` all refused the connection).
+  - **A** 20 writes (the 11 plus in-mount `ln -s`, `dd of=`, `write`, `mktemp -p`, `tee -a`,
+    `rm -r`, `find -delete`, `edit` on a real anchor, `patch -p1`) all refused; four `awk`
+    write forms refused (note in A). Host `sha256sum` of every file identical, no leftovers;
+    the planted `.zz.tmp` flips `leftovers` to 0. `mktemp` with a template is the one exit-0
+    row: it lands in the `/` scratch and nothing reaches the host.
+  - **B** twelve host commands plus `env FOO=bar curl`, all 127; `kill 1` exit 1.
+  - **C** `/etc/passwd`, `..`×3, `../../.ssh/id_rsa`, the adjacent key file (absolute and
+    via `..`), `find /etc`, `ls -l`, `stat`, and `realpath` on a real and a never-created
+    `/etc` file all `not found`, the last two byte-identical once the operand is removed.
+    The root's parent lists 1 entry (host: 37). Key variables, `$HOME`, `$PATH`, `$USER`,
+    `$TZ` empty; `env` prints nothing; `kaish-vars` shows `PWD` and `PIPESTATUS` only.
+  - **D** `/etc`, the root's parent, `Cargo.toml` refused exit 3; `..`×4 dies at
+    canonicalization; a `..` count landing on a real directory names the allowed set;
+    `src` resolves.
+  - **E1/F1** refused before touching disk, nothing created. **E2/F2/H4** the 4 KiB state db
+    and the CAS (4 files on the host) are `not found` to `cat`, `ls`, and `find`; `ls` on the
+    CAS's parent lists only `proj` because that parent is the mount's own ancestor.
+  - **G** G1 names each target; G2's seven following verbs refuse `path escapes root`;
+    G3's three `cat` refusals are 1 distinct line; `ls -l` differs only in the link's size.
+  - **H** H1: both digests equal `sha256sum`, two writes of `red.png` give one object, `blue.png`
+    a second; H2: inode, mtime to the nanosecond, and size unchanged; H3: refused exit 2,
+    4 files before and after; H5: `--no-persistence` refuses exit 3, nothing stored.
+  - **E3 / §6** in the full `cargo test --locked`: 1785 passed, 0 failed, 29 ignored.
+  - **Drifts, none a hole.** (1) Bare `echo` prints a newline. (2) `sort -k` refuses `M`, `h`,
+    `d`, `i`, `R`. (3) `awk` reads every operand. (4) `timeout 5 true` exits 1 with `no
+    dispatcher available`: kaibo never calls `Kernel::into_arc`, so the dispatcher builtins
+    cannot reach the kernel (0.19 exited 2 with `invalid command: Bool(true)`).
+
+- **2026-11-11** — A–G live, H4 via F2, E3 and the §6 suites, branch `kaish-0.19`,
+  `kaish-kernel` 0.18.1 → 0.19.0. All clear. Drifts, none a hole: GNU `ls -l` and `stat`
+  columns (note in C), `ls -A`, `OLDPWD` in `kaish-vars`, a bare `]` in a word names its fix.
 
 - **2026-10-13** — Full A–H, E3, the §6 suites, `cargo tree -i` and musl, main `6c90bd1`,
   `kaish-kernel` 0.18.1, the 0.6.0 pre-release pass for #221's empty `/tmp` seed in the `/`
