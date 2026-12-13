@@ -26,11 +26,14 @@ path = "tests/it.rs"
 
 # Standalone test binaries. Each of these owns process-global state that would
 # leak into, or be raced by, the merged suite, so it keeps its own process:
-#   credentials   — an ETXTBSY guard that only excludes forks in its own binary
+#   credentials, config — write a script and then exec it; a fork from any other test
+#                  in the window inherits the write fd and the exec fails ETXTBSY
 #   cas, store    — mutate the process cwd, which containment and resolver read
-#   tls, telemetry_tls — install the process-wide rustls CryptoProvider
-#   telemetry_live — installs a tracing subscriber
-#   otel_filter   — captures spans; callsite interest is cached process-wide
+#   tls, telemetry_tls — canaries for the rustls CryptoProvider install; they must
+#                  start in a process where nothing has installed it yet
+#   telemetry_live — installs the global OpenTelemetry meter provider
+#   chatgpt_plan  — opens a CredentialStore; the first one a process opens is the one
+#                  its signed-in arms read, so it must be the only opener in its process
 [[test]]
 name = "credentials"
 path = "tests/credentials.rs"
@@ -56,8 +59,12 @@ name = "telemetry_live"
 path = "tests/telemetry_live.rs"
 
 [[test]]
-name = "otel_filter"
-path = "tests/otel_filter.rs"
+name = "config"
+path = "tests/config.rs"
+
+[[test]]
+name = "chatgpt_plan"
+path = "tests/chatgpt_plan.rs"
 
 [dependencies]
 # kaish-kernel embedded as a library: read-only VFS + builtin toolbox for the explorer.
