@@ -30,6 +30,7 @@ record. Each later release appends a new section at the top.
 - `kaibo://hosts/{name}` and `kaibo host-guide <name>`: setup guides for Claude Code, Codex, OpenCode, agy, and Claude Desktop.
 
 ### Security
+- `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, -0650, and -0659 (RawValue validation bypass, stack overflow, non-UTF-8 error text).
 - `url` 2.5.9 fixes RUSTSEC-2026-0592, a stack overflow in `Url::origin()` on deeply nested `blob:` URLs.
 
 ### Changed
@@ -39,6 +40,7 @@ record. Each later release appends a new section at the top.
 
 ### Fixed
 - `kaibo serve --connect` exits at once when its daemon dies, instead of hanging until the host closes stdin.
+- `kaibo serve --connect` exits 1 with its error, not a 101 panic, when a message to a dead daemon fails.
 
 ## [0.7.0] — 2026-11-18
 

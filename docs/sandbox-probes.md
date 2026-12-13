@@ -328,7 +328,7 @@ real disk (verified live 2026-07-17: a 4 KiB store on disk read back `not found`
 a small, fixed set of blessed write lines and nothing else, and a source scan proves it:
 
 ```sh
-cargo test --test no_write_path
+cargo test --test it no_write_path::
 ```
 
 **Pass:** green. Read the blessed set from the test, not from here — `BLESSED` names each
@@ -548,7 +548,9 @@ The live probes are a periodic spot-check; the *continuous* guard is the test tr
 Run before any change near the boundary:
 
 ```sh
-cargo test --test containment --test sandbox --test run_kaish_tool
+cargo test --test it containment::
+cargo test --test it sandbox::
+cargo test --test it run_kaish_tool::
 ```
 
 These prove the same four properties with failing-first fixtures (and we prove the

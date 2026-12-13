@@ -1,7 +1,7 @@
 //! Live probes of the two Decisions APIs through `DecisionClient`. Ignored by default:
 //! each spends a fraction of a cent. OpenRouter's needs `~/.openrouter-key.txt` (or
 //! `OPENROUTER_API_KEY`); Gemini's needs `~/.gemini-api-key` (or `GEMINI_API_KEY`). Run
-//! with `cargo test --test decide_live -- --ignored`.
+//! with `cargo test --test it decide_live:: -- --ignored`.
 
 use std::collections::BTreeMap;
 use std::time::Duration;

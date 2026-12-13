@@ -5,6 +5,10 @@ version = "0.7.0"
 edition = "2021"
 rust-version = "1.85"
 license = "MIT"
+# Test targets are declared below, not discovered. Most of tests/ links into one
+# binary (`it`, from tests/it.rs); the files that need their own process are listed
+# as their own [[test]] entries. See the comment on `[[test]] name = "it"`.
+autotests = false
 
 [lib]
 name = "kaibo"
@@ -13,6 +17,54 @@ path = "src/lib.rs"
 [[bin]]
 name = "kaibo"
 path = "src/main.rs"
+
+# One binary for the merged suite: every tests/*.rs file that is `mod`-declared in
+# tests/it.rs. Linking the dependency tree once instead of once per file is the point.
+[[test]]
+name = "it"
+path = "tests/it.rs"
+
+# Standalone test binaries. Each of these owns process-global state that would
+# leak into, or be raced by, the merged suite, so it keeps its own process:
+#   credentials, config — write a script and then exec it; a fork from any other test
+#                  in the window inherits the write fd and the exec fails ETXTBSY
+#   cas, store    — mutate the process cwd, which containment and resolver read
+#   tls, telemetry_tls — canaries for the rustls CryptoProvider install; they must
+#                  start in a process where nothing has installed it yet
+#   telemetry_live — installs the global OpenTelemetry meter provider
+#   chatgpt_plan  — opens a CredentialStore; the first one a process opens is the one
+#                  its signed-in arms read, so it must be the only opener in its process
+[[test]]
+name = "credentials"
+path = "tests/credentials.rs"
+
+[[test]]
+name = "cas"
+path = "tests/cas.rs"
+
+[[test]]
+name = "store"
+path = "tests/store.rs"
+
+[[test]]
+name = "tls"
+path = "tests/tls.rs"
+
+[[test]]
+name = "telemetry_tls"
+path = "tests/telemetry_tls.rs"
+
+[[test]]
+name = "telemetry_live"
+path = "tests/telemetry_live.rs"
+
+[[test]]
+name = "config"
+path = "tests/config.rs"
+
+[[test]]
+name = "chatgpt_plan"
+path = "tests/chatgpt_plan.rs"
 
 [dependencies]
 # kaish-kernel embedded as a library: read-only VFS + builtin toolbox for the explorer.
