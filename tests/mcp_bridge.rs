@@ -24,6 +24,9 @@ use rmcp::service::ServiceExt;
 use rmcp::transport::{ConfigureCommandExt, TokioChildProcess};
 use tempfile::TempDir;
 
+// Each MCP file loads its own copy of the shared suite as a module of its own. The
+// merged binary (tests/it.rs) would otherwise trip clippy::duplicate_mod on the repeat.
+#[allow(clippy::duplicate_mod)]
 #[path = "common/mcp_suite.rs"]
 mod suite;
 use suite::{bounded, ChildEnv, Connected};

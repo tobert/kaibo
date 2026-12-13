@@ -1,7 +1,7 @@
 //! A live probe of DeepSeek's Search and Fetch APIs through `WebClient`. Ignored by
 //! default: it makes one search and one fetch ($0.75 per 1,000 calls each) and needs the
 //! key in `~/.deepseek-key` (or `DEEPSEEK_API_KEY`). Run with
-//! `cargo test --test web_live -- --ignored`.
+//! `cargo test --test it web_live:: -- --ignored`.
 
 use std::time::Duration;
 
