@@ -157,9 +157,13 @@ impl RawBridge {
     }
 
     fn send(&mut self, json: serde_json::Value) {
+        self.try_send(json).unwrap();
+    }
+
+    fn try_send(&mut self, json: serde_json::Value) -> std::io::Result<()> {
         let stdin = self.child.stdin.as_mut().unwrap();
-        writeln!(stdin, "{json}").unwrap();
-        stdin.flush().unwrap();
+        writeln!(stdin, "{json}")?;
+        stdin.flush()
     }
 
     fn read(&mut self) -> Option<serde_json::Value> {
@@ -317,10 +321,20 @@ async fn a_daemon_that_dies_ends_the_bridge_with_a_failure() {
         ],
     );
     bridge.initialize();
+    assert!(
+        bridge.child.try_wait().unwrap().is_none(),
+        "the bridge exited before its daemon was killed"
+    );
     daemon.child.kill().unwrap();
     daemon.child.wait().unwrap();
-    // The host asks for something; the dead daemon cannot answer.
-    bridge.send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}));
+    // The host asks for something; the dead daemon cannot answer. The bridge exits as
+    // soon as it sees the daemon gone (#270), so it may already be gone, and the write
+    // then fails with EPIPE. Either way, the exit status below is the check.
+    match bridge.try_send(serde_json::json!({"jsonrpc":"2.0","id":2,"method":"tools/list"})) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => {}
+        Err(e) => panic!("write to the bridge: {e}"),
+    }
     let status = bounded("the bridge exits after its daemon dies", async {
         loop {
             if let Some(s) = bridge.child.try_wait().unwrap() {
@@ -330,10 +344,15 @@ async fn a_daemon_that_dies_ends_the_bridge_with_a_failure() {
         }
     })
     .await;
-    assert_eq!(status.code(), Some(1), "stderr: {}", bridge.stderr());
+    let stderr = bridge.stderr();
+    assert_eq!(status.code(), Some(1), "stderr: {stderr}");
     assert!(
-        bridge.stderr().contains("ended the session"),
-        "names what happened"
+        stderr.contains("ended the session"),
+        "names what happened; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("a message to the host failed"),
+        "the daemon side ended it, not the host side; stderr: {stderr}"
     );
 }
 
