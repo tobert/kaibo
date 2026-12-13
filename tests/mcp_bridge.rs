@@ -321,6 +321,10 @@ async fn a_daemon_that_dies_ends_the_bridge_with_a_failure() {
         ],
     );
     bridge.initialize();
+    assert!(
+        bridge.child.try_wait().unwrap().is_none(),
+        "the bridge exited before its daemon was killed"
+    );
     daemon.child.kill().unwrap();
     daemon.child.wait().unwrap();
     // The host asks for something; the dead daemon cannot answer. The bridge exits as
@@ -340,10 +344,15 @@ async fn a_daemon_that_dies_ends_the_bridge_with_a_failure() {
         }
     })
     .await;
-    assert_eq!(status.code(), Some(1), "stderr: {}", bridge.stderr());
+    let stderr = bridge.stderr();
+    assert_eq!(status.code(), Some(1), "stderr: {stderr}");
     assert!(
-        bridge.stderr().contains("ended the session"),
-        "names what happened"
+        stderr.contains("ended the session"),
+        "names what happened; stderr: {stderr}"
+    );
+    assert!(
+        !stderr.contains("a message to the host failed"),
+        "the daemon side ended it, not the host side; stderr: {stderr}"
     );
 }
 

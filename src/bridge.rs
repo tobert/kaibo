@@ -106,6 +106,9 @@ where
     };
     let mut daemon_writer = tokio::spawn(drain(daemon_queue));
     let mut host_writer = tokio::spawn(drain(host_queue));
+    // A `JoinHandle` panics if polled again once it has completed, so the loop records
+    // which writer it already collected, and closing skips that one.
+    let (mut daemon_writer_done, mut host_writer_done) = (false, false);
 
     let result = loop {
         tokio::select! {
@@ -129,14 +132,20 @@ where
                 }
                 None => break Err(BridgeError::DaemonClosed),
             },
-            done = &mut daemon_writer => break Err(match done {
-                Ok(Err(e)) => BridgeError::Daemon(e),
-                _ => BridgeError::Daemon("the writer stopped".into()),
-            }),
-            done = &mut host_writer => break Err(match done {
-                Ok(Err(e)) => BridgeError::Host(e),
-                _ => BridgeError::Host("the writer stopped".into()),
-            }),
+            done = &mut daemon_writer => {
+                daemon_writer_done = true;
+                break Err(match done {
+                    Ok(Err(e)) => BridgeError::Daemon(e),
+                    _ => BridgeError::Daemon("the writer stopped".into()),
+                });
+            }
+            done = &mut host_writer => {
+                host_writer_done = true;
+                break Err(match done {
+                    Ok(Err(e)) => BridgeError::Host(e),
+                    _ => BridgeError::Host("the writer stopped".into()),
+                });
+            }
         }
     };
     // Let queued messages go out (a final answer the host is still waiting for), then
@@ -144,8 +153,12 @@ where
     drop(to_daemon);
     drop(to_host);
     let _ = tokio::time::timeout(CLOSE_TIMEOUT, async {
-        let _ = daemon_writer.await;
-        let _ = host_writer.await;
+        if !daemon_writer_done {
+            let _ = daemon_writer.await;
+        }
+        if !host_writer_done {
+            let _ = host_writer.await;
+        }
         let _ = daemon.close().await;
         let _ = host.close().await;
     })
@@ -164,4 +177,81 @@ pub async fn run(path: &Path) -> Result<(), BridgeError> {
     );
     let host = IntoTransport::<RoleServer, _, _>::into_transport(rmcp::transport::io::stdio());
     pump(host, daemon).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
+
+    /// The host end: hands the pump one request, then stays open and quiet.
+    struct Host(Option<RxJsonRpcMessage<RoleServer>>);
+
+    impl Transport<RoleServer> for Host {
+        type Error = std::io::Error;
+        fn send(
+            &mut self,
+            _: TxJsonRpcMessage<RoleServer>,
+        ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+            std::future::ready(Ok(()))
+        }
+        fn receive(
+            &mut self,
+        ) -> impl std::future::Future<Output = Option<RxJsonRpcMessage<RoleServer>>> + Send
+        {
+            let next = self.0.take();
+            async move {
+                match next {
+                    Some(m) => Some(m),
+                    None => std::future::pending().await,
+                }
+            }
+        }
+        fn close(&mut self) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    /// The daemon end: its stream stays open, but every send fails, as a write to a
+    /// daemon that died does before the stream notices.
+    struct DeadDaemon;
+
+    impl Transport<RoleClient> for DeadDaemon {
+        type Error = std::io::Error;
+        fn send(
+            &mut self,
+            _: TxJsonRpcMessage<RoleClient>,
+        ) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send + 'static {
+            std::future::ready(Err(std::io::ErrorKind::BrokenPipe.into()))
+        }
+        fn receive(
+            &mut self,
+        ) -> impl std::future::Future<Output = Option<RxJsonRpcMessage<RoleClient>>> + Send
+        {
+            std::future::pending()
+        }
+        fn close(&mut self) -> impl std::future::Future<Output = Result<(), Self::Error>> + Send {
+            std::future::ready(Ok(()))
+        }
+    }
+
+    /// A failed send toward the daemon ends the pump with an error, not a panic: the
+    /// writer task that failed is not awaited a second time while closing.
+    #[tokio::test]
+    async fn a_failed_send_to_the_daemon_ends_the_pump_with_an_error() {
+        let request: RxJsonRpcMessage<RoleServer> = serde_json::from_value(
+            serde_json::json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
+        )
+        .expect("a tools/list request");
+        let result = tokio::time::timeout(
+            Duration::from_secs(10),
+            pump(Host(Some(request)), DeadDaemon),
+        )
+        .await
+        .expect("the pump ends");
+        match result {
+            Err(BridgeError::Daemon(e)) => assert!(e.contains("broken pipe"), "{e}"),
+            other => panic!("expected a daemon send failure, got {other:?}"),
+        }
+    }
 }

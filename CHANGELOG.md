@@ -37,6 +37,7 @@ record. Each later release appends a new section at the top.
 
 ### Fixed
 - `kaibo serve --connect` exits at once when its daemon dies, instead of hanging until the host closes stdin.
+- `kaibo serve --connect` exits 1 with its error, not a 101 panic, when a message to a dead daemon fails.
 
 ## [0.7.0] — 2026-11-18
 
