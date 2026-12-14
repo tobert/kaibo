@@ -15,6 +15,8 @@ pub struct DecideCall {
     pub state: serde_json::Value,
     pub questions: std::collections::BTreeMap<String, Question>,
     pub attach: Vec<String>,
+    /// Who named `attach`: the MCP tool passes `Caller`, `kaibo decide` passes `Operator`.
+    pub attach_origin: crate::attach::AttachOrigin,
     pub image_resolution: Option<ImageResolution>,
     pub cast: Option<String>,
 }
@@ -138,7 +140,11 @@ impl Resolver {
             // The per-file ceiling is the whole call's budget, so a single file up to it
             // reaches `classify_media`, whose refusals name the image or audio cap.
             let files = self
-                .read_contained(&call.attach, crate::decide::MAX_MEDIA_TOTAL_BYTES)
+                .read_contained(
+                    &call.attach,
+                    crate::decide::MAX_MEDIA_TOTAL_BYTES,
+                    call.attach_origin,
+                )
                 .await
                 .map_err(PrepareError::setup)?;
             let mut media = Vec::with_capacity(files.len());

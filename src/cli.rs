@@ -39,6 +39,7 @@ use clap::{Args, Parser, Subcommand};
 use rig_core::completion::Usage;
 use rmcp::ErrorData as McpError;
 
+use crate::attach::AttachOrigin;
 use crate::batch::{BatchItem, BatchPoll};
 use crate::config::{Config, Lane, ModelRole, ToolDisables};
 use crate::consult::{
@@ -453,7 +454,9 @@ pub struct ConsultArgs {
     /// Workspace file to give the investigation. Files are inlined into the prompt in
     /// the order you pass them, while the `[defaults] inline_attach_budget` lasts (262144
     /// bytes by default); past that the model is directed to read the file whole instead.
-    /// An image needs a vision-capable cast. Repeatable.
+    /// A text file outside the project root is inlined only if it fits what the files
+    /// inside the root leave of that budget, and refused otherwise. An image must be
+    /// inside the root and needs a vision-capable cast. Repeatable.
     #[arg(long, value_name = "FILE", action = clap::ArgAction::Append)]
     pub attach: Vec<String>,
 
@@ -503,8 +506,8 @@ pub struct OneshotArgs {
     pub prompt: String,
 
     /// Workspace file to inline as context — kaibo reads it so its bytes never pass
-    /// through your context. Prefer whole files; an image needs a vision-capable cast.
-    /// Repeatable.
+    /// through your context. Any path works, such as `/tmp/change.diff`, even outside the
+    /// allowed set. Prefer whole files; an image needs a vision-capable cast. Repeatable.
     #[arg(long, value_name = "FILE", action = clap::ArgAction::Append)]
     pub attach: Vec<String>,
 
@@ -573,8 +576,9 @@ pub struct DecideArgs {
     #[arg(long)]
     pub print_questions: bool,
 
-    /// Image (png, jpeg, gif, webp) or audio (wav, mp3) file to send beside the state, a
-    /// path inside the allowed set. Only a Gemini decision cast takes files. Repeatable.
+    /// Image (png, jpeg, gif, webp) or audio (wav, mp3) file to send beside the state, at
+    /// any path, even outside the allowed set. Only a Gemini decision cast takes files.
+    /// Repeatable.
     #[arg(long, value_name = "FILE", action = clap::ArgAction::Append)]
     pub attach: Vec<String>,
 
@@ -828,8 +832,9 @@ pub struct BatchSubmitArgs {
     #[arg(required = true, value_name = "PROMPT")]
     pub prompts: Vec<String>,
 
-    /// Workspace file inlined as shared context for every prompt (kaibo reads it so its
-    /// bytes never pass through your context). Repeatable.
+    /// File inlined as shared context for every prompt (kaibo reads it so its bytes never
+    /// pass through your context). Any path works, even outside the allowed set.
+    /// Repeatable.
     #[arg(long, value_name = "FILE", action = clap::ArgAction::Append)]
     pub attach: Vec<String>,
 
@@ -1171,10 +1176,15 @@ async fn resolve_and_run(
         .arm(&cast, ModelRole::Synth)
         .map_err(SetupError::setup)?;
 
-    let attachments =
-        Resolver::resolve_consult_attachments(&root, &args.attach, inline_budget, sandbox)
-            .await
-            .map_err(SetupError::setup)?;
+    let attachments = Resolver::resolve_consult_attachments(
+        &root,
+        &args.attach,
+        inline_budget,
+        sandbox,
+        AttachOrigin::Operator,
+    )
+    .await
+    .map_err(SetupError::setup)?;
     Resolver::gate_consult_image_attachments(
         &attachments,
         synth.caps.vision,
@@ -1547,7 +1557,7 @@ async fn oneshot_inner(
     // Attachments read + containment-checked server-side (bytes never transit your
     // context); an image needs a vision-capable cast.
     let attachments = resolver
-        .resolve_attachments(&args.attach)
+        .resolve_attachments(&args.attach, AttachOrigin::Operator)
         .await
         .map_err(SetupError::setup)?;
     resolver
@@ -1771,6 +1781,7 @@ async fn decide_inner(
                 state,
                 questions,
                 attach: args.attach.clone(),
+                attach_origin: AttachOrigin::Operator,
                 image_resolution: args.image_resolution,
                 cast: common.cast.clone(),
             },
@@ -3218,7 +3229,7 @@ async fn batch_submit_inner(
     // Attachments (shared context) + vision gate before the network — a bad path or a
     // vision misconfig is a clean refusal, not a half-submitted batch.
     let attachments = resolver
-        .resolve_attachments(&args.attach)
+        .resolve_attachments(&args.attach, AttachOrigin::Operator)
         .await
         .map_err(SetupError::setup)?;
     resolver

@@ -61,6 +61,25 @@ pub const DEFAULT_MAX_TOTAL_BYTES: u64 = 1 << 25; // 32 MiB across all attachmen
 /// share one ceiling.
 pub use crate::view_image::DEFAULT_MAX_IMAGE_BYTES;
 
+/// Who named an attachment path, which decides the boundary it is read under.
+///
+/// - [`Caller`](Self::Caller) — an MCP tool's `attach`, named by the calling agent: the
+///   path must resolve inside the allowed set, read through a worker rooted at its
+///   containing tree.
+/// - [`Operator`](Self::Operator) — a CLI `--attach` the human typed (only `cli.rs`
+///   tags this). A file outside the allowed set is still canonicalized, file-checked,
+///   size-checked and read through the read-only VFS, but through a one-off worker
+///   rooted at the canonical file's parent rather than refused. This widens nothing the
+///   model can steer: the worker reads that one file and is dropped, and `run_kaish`,
+///   `view_image` and the MCP tools keep the allowed set.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachOrigin {
+    /// Named by an MCP caller: the allowed set bounds it.
+    Caller,
+    /// Named by the operator on the command line.
+    Operator,
+}
+
 /// One resolved attachment, ready to fold into a provider request. The path is the
 /// caller-facing label (what they passed), kept for the `<file>` wrapper and the image
 /// part's provenance — never the canonical on-disk path, which is an implementation

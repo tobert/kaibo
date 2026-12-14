@@ -34,6 +34,8 @@ record. Each later release appends a new section at the top.
 - Background jobs (`job-N`) are recorded in the state db: a finished answer stays readable for 7 days across restarts and from other kaibo processes, and a job whose process ended reads as interrupted.
 - `job_cancel` on a job another kaibo process runs takes effect within about ten seconds.
 - The `configure` prompt points the agent at its own host's guide and at the socket guide.
+- `--attach` on `kaibo oneshot`, `batch submit`, and `decide` reads a file you name outside the allowed set, such as `/tmp/x.diff`; MCP `attach` keeps the boundary.
+- `kaibo consult --attach` inlines a text file outside the project root when it fits the inline budget, and refuses it otherwise.
 
 ### Fixed
 - `kaibo serve --connect` exits at once when its daemon dies, instead of hanging until the host closes stdin.
