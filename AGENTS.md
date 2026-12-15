@@ -161,7 +161,7 @@ surface rule in the invariants).
   rig-core's default features, rig-reqwest's default features, or otlp's `reqwest-rustls`)
   silently re-pulls aws-lc (rig-reqwest's also pulls `webpki-root-certs`, the bundled-roots
   crate) — the Cargo.toml comments mark each of those four off, and `cargo tree -i
-  webpki-root-certs` must come back empty too. rig gets kaibo's own client through
+  webpki-root-certs` must come back empty too, for every target we build (`--target all` lists it through `rustls-platform-verifier`'s wasm32-only dependency). rig gets kaibo's own client through
   `From<reqwest::Client> for ReqwestClient`. See **Build & release**.
 
 ## Working here

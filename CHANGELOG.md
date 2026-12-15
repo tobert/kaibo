@@ -15,39 +15,38 @@ record. Each later release appends a new section at the top.
 
 ## [Unreleased]
 
+## [0.8.0] — 2026-12-15
+
+### Added
+- `kaibo decide` asks typed questions about a state from the command line: `--attach`, `--image-resolution`, `--ask`, `--choice`, `--score`, `--print-questions`; exit codes match `oneshot`.
+- `decide` takes image (png, jpeg, gif, webp) and audio (wav, mp3) files in `attach` on a Gemini decision cast, with `image_resolution` (`low` to `ultra_high`); OpenRouter's Jev refuses them.
+- `kaibo serve --connect[=auto|required]` forwards a stdio host to a running daemon on the Unix socket, so hosts that cannot dial a socket share one kaibo; `--connect=off` and `--no-connect` turn it off.
+- `kaibo jobs list|get|wait|cancel` reads background jobs (`job-N`) from the state db with no server running; exits 4 for a failed, canceled, or interrupted job.
+- Preview: `kaibo serve --http` serves MCP as streamable HTTP on an owner-only Unix socket; off by default, no TCP listener, no token. Setup: `kaibo://config/http`.
+- `kaibo://config` shows `[http]`: enabled and the socket path.
+- `kaibo://configure` serves the configure walkthrough as a resource, for hosts without MCP prompts such as Codex.
+- `kaibo://hosts/{name}` and `kaibo host-guide <name>`: setup guides for Claude Code, Codex, OpenCode, agy, and Claude Desktop.
+
 ### Changed
 - Moves to kaish 0.20.0, which adds no builtins; the read-only mount, the `/` scratch, and the external-command gate are unchanged.
 - Bare `echo` and `echo ""` print a newline, as GNU does; `echo -n` still prints none.
 - `sort -k` refuses the `M`, `h`, `d`, `i`, and `R` modifiers with exit 2; it used to sort as text and exit 0.
 - `awk` reads every file operand and refuses `ENVIRON`, `ARGV`, `ARGC`, `SUBSEP`, `CONVFMT`, and `OFMT` by name.
 - `2>&1`, `1>&2`, and `&>` keep the order the command wrote its output.
-
-### Added
-- `kaibo decide --ask`, `--choice`, and `--score` build questions from flags, `--print-questions` prints the `--questions` JSON they expand to, and `state` is optional with `--attach`.
-- `kaibo decide` asks typed questions about a state from the command line, with `--attach` and `--image-resolution`; exit codes match `oneshot`.
-- `decide` takes image (png, jpeg, gif, webp) and audio (wav, mp3) files in `attach` on a Gemini decision cast, with `image_resolution` (`low` to `ultra_high`); OpenRouter's Jev refuses them.
-- `kaibo serve --connect[=auto|required]` (`--connect=off` and `--no-connect` turn it off) forwards a stdio host to a running daemon on the Unix socket, so hosts that cannot dial a socket share one kaibo; also `[server.http] connect`, `KAIBO_CONNECT`, `--no-connect`.
-- `kaibo jobs list|get|wait|cancel` reads background jobs (`job-N`) from the state db, with no server running; exits 4 for a failed, canceled, or interrupted job.
-- Preview: `kaibo serve --http` serves MCP as streamable HTTP on an owner-only Unix socket (default `$XDG_RUNTIME_DIR/kaibo/mcp.sock`; `--socket`, `[server.http] socket`); off by default, no TCP listener, no token. Setup: `kaibo://config/http`.
-- `kaibo://config` shows `[http]`: enabled and the socket path.
-- `kaibo://configure` serves the configure walkthrough as a resource, for hosts without MCP prompts such as Codex.
-- `kaibo://hosts/{name}` and `kaibo host-guide <name>`: setup guides for Claude Code, Codex, OpenCode, agy, and Claude Desktop.
-
-### Security
-- `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, -0650, and -0659 (RawValue validation bypass, stack overflow, non-UTF-8 error text).
-- `url` 2.5.9 fixes RUSTSEC-2026-0592, a stack overflow in `Url::origin()` on deeply nested `blob:` URLs.
-
-### Changed
-- The refusal for an MCP `consult` attachment outside the project root now names `--attach` on the command line as the way in.
-- Background jobs (`job-N`) are recorded in the state db: a finished answer stays readable for 7 days across restarts and from other kaibo processes, and a job whose process ended reads as interrupted.
-- `job_cancel` on a job another kaibo process runs takes effect within about ten seconds.
-- The `configure` prompt points the agent at its own host's guide and at the socket guide.
 - `--attach` on `kaibo oneshot`, `batch submit`, and `decide` reads a file you name outside the allowed set, such as `/tmp/x.diff`; MCP `attach` keeps the boundary.
 - `kaibo consult --attach` inlines a text file outside the project root when it fits the inline budget, and refuses it otherwise.
+- The refusal for an MCP `consult` attachment outside the project root names `--attach` on the command line as the way in.
+- Background jobs (`job-N`) are recorded in the state db: a finished answer stays readable for 7 days across restarts and from other kaibo processes.
+- `job_cancel` on a job another kaibo process runs takes effect within about ten seconds.
+- The `configure` prompt points the agent at its own host's guide and at the socket guide.
 
 ### Fixed
 - `kaibo serve --connect` exits at once when its daemon dies, instead of hanging until the host closes stdin.
 - `kaibo serve --connect` exits 1 with its error, not a 101 panic, when a message to a dead daemon fails.
+
+### Security
+- `serde_json` 1.0.157 fixes RUSTSEC-2026-0649, -0650, and -0659.
+- `url` 2.5.9 fixes RUSTSEC-2026-0592, a stack overflow in `Url::origin()` on deeply nested `blob:` URLs.
 
 ## [0.7.0] — 2026-11-18
 
