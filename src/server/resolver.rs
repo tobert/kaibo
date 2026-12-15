@@ -808,9 +808,10 @@ impl Resolver {
                 return Err(McpError::invalid_params(
                     format!(
                         "attached file {} resolves outside the project root {} — consult reads \
-                         attachments through its shell, which only mounts that. Paste it into \
-                         `context`, or use `oneshot`/`batch` attach (which inline a file from \
-                         anywhere in the allowed set).",
+                         attachments through its shell, which only mounts that. Move the file \
+                         under the project root, paste it into `context`, or name it with `--attach` \
+                         on the command line (`kaibo consult` or `kaibo oneshot`), which reads a \
+                         file from any directory.",
                         raw.display(),
                         root.display(),
                     ),

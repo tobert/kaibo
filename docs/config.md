@@ -550,6 +550,12 @@ back on, since the model's shell mounts only the root. It is inlined when it fit
 the in-root attachments leave of the budget, and refused otherwise. An MCP caller's
 `attach` must stay inside the root.
 
+A file named with `--attach` on the command line is operator input, so `kaibo oneshot`,
+`kaibo batch submit`, and `kaibo decide` read it from any directory, and `kaibo consult`
+reads it as above. `consult` refuses an image outside the root, because `view_image` reads
+only inside it. `kaibo deliberate --attach` and every MCP tool's `attach` stay inside the
+allowed set.
+
 `0` inlines nothing, turning every text attachment into a directive. That is the escape
 hatch for a small-context cast, such as a 4K-context local model that chokes on inlined
 bytes a hosted model absorbs without trouble.
