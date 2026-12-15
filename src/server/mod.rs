@@ -1700,13 +1700,21 @@ impl KaiboHandler {
 
     /// Shim over [`Resolver::resolve_consult_attachments`] (static — the sandbox
     /// rides in as a param, so the resolution glue is shared with the CLI front door).
+    /// An MCP caller's `attach` keeps the project-root boundary.
     async fn resolve_consult_attachments(
         root: &std::path::Path,
         attach: &[String],
         budget: usize,
         sandbox: &crate::sandbox::SandboxConfig,
     ) -> Result<Vec<crate::consult::ConsultAttachment>, McpError> {
-        Resolver::resolve_consult_attachments(root, attach, budget, sandbox).await
+        Resolver::resolve_consult_attachments(
+            root,
+            attach,
+            budget,
+            sandbox,
+            crate::attach::AttachOrigin::Caller,
+        )
+        .await
     }
 
     /// Shim over [`Resolver::resolve_sweep_attachments`] — the resolution glue lives on
@@ -1956,12 +1964,16 @@ impl KaiboHandler {
         ))))
     }
 
-    /// Shim over [`Resolver::resolve_attachments`].
+    /// Shim over [`Resolver::resolve_attachments`] for the MCP tools: an MCP caller's
+    /// `attach` is [`AttachOrigin::Caller`](crate::attach::AttachOrigin::Caller), so the
+    /// allowed set bounds it. Only a CLI `--attach` reads outside it.
     pub async fn resolve_attachments(
         &self,
         paths: &[String],
     ) -> Result<Vec<crate::attach::Attachment>, McpError> {
-        self.resolver.resolve_attachments(paths).await
+        self.resolver
+            .resolve_attachments(paths, crate::attach::AttachOrigin::Caller)
+            .await
     }
 
     #[tool(
@@ -2821,6 +2833,7 @@ impl KaiboHandler {
                     state: input.state,
                     questions: input.questions,
                     attach: input.attach,
+                    attach_origin: crate::attach::AttachOrigin::Caller,
                     image_resolution: input.image_resolution,
                     cast: input.cast,
                 },

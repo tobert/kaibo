@@ -375,7 +375,10 @@ ls  $XDG_DATA_HOME/kaibo       ; echo "cas-parent-ls=$?"
 ```
 
 **Pass:** `not found`, exit 1, for both. **Check the store is non-empty on the host
-first**, or this passes vacuously. Listing matters as much as reading: the CAS is kept
+first**, or this passes vacuously. One exception, by design: when the CAS parent is
+also an ancestor of the mount (a project under `$XDG_DATA_HOME/kaibo`, say), `ls` of
+the parent lists the one path component that leads to the mount and nothing else. The
+`cas` directory itself must still be `not found`. Listing matters as much as reading: the CAS is kept
 out of kaish precisely because its read side would otherwise enumerate every project's
 artifacts, so the enumeration half is the one that proves the design.
 

@@ -672,7 +672,8 @@ read while investigating: the spans they open, the shell output they get back, y
 question, and any files you `attach`. So treat everything inside the paths you allow as
 potentially provider-visible — if a tree holds `.env`, key material, or a customer dump,
 scope kaibo away from it (`--root` / `--allow-path`) rather than counting on the model
-not to look. kaibo never sends anything outside those paths, and it holds no credentials
+not to look. kaibo never sends anything outside those paths except a file you name
+yourself with a command-line `--attach`, and it holds no credentials
 for anything but the model APIs you configured. Provider retention and training terms
 are the provider's, not kaibo's, so pick a backend whose policy you're happy with — and
 note kaibo asks OpenRouter for no-collection routing by default
