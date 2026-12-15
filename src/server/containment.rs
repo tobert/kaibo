@@ -37,6 +37,25 @@ pub(crate) fn no_default_root_text(allowed: &[PathBuf]) -> String {
     }
 }
 
+/// The directory a one-off worker mounts to read an operator-named file outside the
+/// allowed set: the canonical file's parent. `canon` is already canonical and a regular
+/// file, so it always has one; the error is for the impossible case, not a silent root.
+pub(crate) fn operator_file_parent(canon: &std::path::Path) -> Result<PathBuf, McpError> {
+    canon
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .ok_or_else(|| {
+            McpError::invalid_params(
+                format!(
+                    "attachment {} has no parent directory to read it from. Name a file \
+                     inside a directory.",
+                    canon.display()
+                ),
+                None,
+            )
+        })
+}
+
 impl super::Resolver {
     /// Resolve a call's project root with containment enforcement:
     ///
@@ -215,15 +234,26 @@ impl super::Resolver {
     /// by racing a re-check. One worker is spawned per *distinct* containing tree and
     /// reused across attachments under it, so the common case (files under one project
     /// root) builds a single worker.
+    ///
+    /// `origin` is who named the paths. An [`AttachOrigin::Operator`] path (a CLI
+    /// `--attach`) outside the allowed set is read through a one-off worker rooted at the
+    /// canonical file's parent instead of being refused; every other check above still
+    /// applies. An [`AttachOrigin::Caller`] path (an MCP tool's `attach`) keeps the
+    /// allowed set.
+    ///
+    /// [`AttachOrigin::Operator`]: crate::attach::AttachOrigin::Operator
+    /// [`AttachOrigin::Caller`]: crate::attach::AttachOrigin::Caller
     pub async fn resolve_attachments(
         &self,
         paths: &[String],
+        origin: crate::attach::AttachOrigin,
     ) -> Result<Vec<crate::attach::Attachment>, McpError> {
         use crate::attach::{classify, DEFAULT_MAX_IMAGE_BYTES, DEFAULT_MAX_TEXT_BYTES};
         let files = self
             .read_contained(
                 paths,
                 DEFAULT_MAX_TEXT_BYTES.max(DEFAULT_MAX_IMAGE_BYTES),
+                origin,
             )
             .await?;
         // Label each attachment with the caller's path (what they typed), not the
@@ -240,11 +270,13 @@ impl super::Resolver {
     /// Read the named files through the read-only VFS and return each one's bytes beside
     /// the path the caller typed. Same checks as
     /// [`resolve_attachments`](Self::resolve_attachments); `max_file_bytes` is the
-    /// per-file ceiling, checked from metadata and again on the bytes read.
+    /// per-file ceiling, checked from metadata and again on the bytes read. `origin`
+    /// decides what happens to a path outside the allowed set, as there.
     pub(crate) async fn read_contained(
         &self,
         paths: &[String],
         max_file_bytes: usize,
+        origin: crate::attach::AttachOrigin,
     ) -> Result<Vec<(String, Vec<u8>)>, McpError> {
         use crate::attach::{check_attachment_bounds, DEFAULT_MAX_ATTACHMENTS, DEFAULT_MAX_TOTAL_BYTES};
         let read_ceiling = max_file_bytes;
@@ -292,9 +324,15 @@ impl super::Resolver {
                 ));
             }
             // Same boundary as a session root — and the tree to root the VFS read at.
-            let tree = self
-                .containing_tree(&canon)
-                .ok_or_else(|| self.containment_error(&raw, &canon))?;
+            // An operator-named file outside it gets a worker rooted at its own parent
+            // instead: the operator typed this one path, and no model steers it.
+            let tree = match (self.containing_tree(&canon), origin) {
+                (Some(tree), _) => tree,
+                (None, crate::attach::AttachOrigin::Operator) => operator_file_parent(&canon)?,
+                (None, crate::attach::AttachOrigin::Caller) => {
+                    return Err(self.containment_error(&raw, &canon))
+                }
+            };
             // Bound the read by the absolute ceiling before slurping.
             if meta.len() > read_ceiling as u64 {
                 return Err(McpError::invalid_params(
@@ -451,7 +489,10 @@ mod tests {
 
         let captured = capture_tracing(async {
             let refusal = resolver
-                .resolve_attachments(std::slice::from_ref(&asked))
+                .resolve_attachments(
+                    std::slice::from_ref(&asked),
+                    crate::attach::AttachOrigin::Caller,
+                )
                 .await;
             assert!(
                 refusal.is_err(),

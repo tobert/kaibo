@@ -2,8 +2,8 @@
 //! standing in for the Gemini Decisions API.
 //!
 //! The exit codes are the contract under test. 2 means the request was wrong (bad
-//! `--questions`), 3 means the environment or boundary blocked a valid request (a file
-//! outside the allowed set, a missing key), 0 means answers printed.
+//! `--questions`), 3 means the environment blocked a valid request (a missing attached
+//! file, a missing key), 0 means answers printed.
 
 use std::io::{Read, Write};
 use std::net::TcpListener;
@@ -200,18 +200,42 @@ fn piped_text_is_appended_to_the_state() {
     assert!(req.contains(r"the command:\n\ngit push --force"), "{req}");
 }
 
-/// A file outside the allowed set is a boundary block: exit 3, and the refusal says so.
+/// A file named on the command line is operator input, so one outside the allowed set
+/// is still sent (#91): the boundary bounds MCP callers and the model, not `--attach`.
 #[test]
-fn a_file_outside_the_allowed_set_exits_3() {
+fn a_file_outside_the_allowed_set_is_sent() {
     let home = tempdir().unwrap();
     let work = tempdir().unwrap();
     let outside = tempdir().unwrap();
     let key = home.path().join("key");
     std::fs::write(&key, "k\n").unwrap(); // test-only temp file
-    std::fs::write(outside.path().join("secret.png"), png()).unwrap(); // test-only temp file
+    std::fs::write(outside.path().join("shot.png"), png()).unwrap(); // test-only temp file
+    let (base, rx) = serve_once(ANSWER);
+    config(home.path(), &base, &key);
+
+    let far = outside.path().join("shot.png");
+    let run = decide(
+        work.path(),
+        home.path(),
+        &["s", "--questions", NOUL, "--attach", far.to_str().unwrap()],
+        None,
+    );
+    assert_eq!(run.code, 0, "stdout: {} stderr: {}", run.stdout, run.stderr);
+    let req = rx.recv().unwrap();
+    assert!(req.contains("\"mime_type\":\"image/png\""), "{req}");
+}
+
+/// A missing file is still refused before any request: exit 3, naming the path.
+#[test]
+fn a_missing_attachment_exits_3() {
+    let home = tempdir().unwrap();
+    let work = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let key = home.path().join("key");
+    std::fs::write(&key, "k\n").unwrap(); // test-only temp file
     config(home.path(), "http://127.0.0.1:1", &key);
 
-    let far = outside.path().join("secret.png");
+    let far = outside.path().join("missing.png");
     let run = decide(
         work.path(),
         home.path(),
@@ -219,7 +243,7 @@ fn a_file_outside_the_allowed_set_exits_3() {
         None,
     );
     assert_eq!(run.code, 3, "stdout: {} stderr: {}", run.stdout, run.stderr);
-    assert!(run.stderr.contains("outside"), "{}", run.stderr);
+    assert!(run.stderr.contains("missing.png"), "{}", run.stderr);
 }
 
 /// A missing key file is an environment problem, not a mistake in the command: exit 3.

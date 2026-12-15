@@ -737,13 +737,27 @@ impl Resolver {
     /// An image is routed to `view_image`. Each path must canonicalize to a regular
     /// file *under `root`* (returned root-relative). Static — the sandbox rides in as a
     /// param so the caller's config drives the read-only VFS the bytes are read through.
-    pub(crate) async fn resolve_consult_attachments(
+    ///
+    /// `origin` widens one case. An [`AttachOrigin::Operator`] file (a CLI `--attach`)
+    /// outside `root` is inlined when it fits what is left of the budget and refused
+    /// when it does not. It is never demoted to a shell read or routed to `view_image`,
+    /// because the model's shell mounts only `root`, and mounting the file's parent would
+    /// widen what the model can read. Its budget check runs after every in-root file is
+    /// counted, and its read goes through a one-off worker rooted at the canonical
+    /// file's parent. An [`AttachOrigin::Caller`] file outside `root` is refused, as
+    /// before.
+    ///
+    /// [`AttachOrigin::Operator`]: crate::attach::AttachOrigin::Operator
+    /// [`AttachOrigin::Caller`]: crate::attach::AttachOrigin::Caller
+    pub async fn resolve_consult_attachments(
         root: &Path,
         attach: &[String],
         budget: usize,
         sandbox: &crate::sandbox::SandboxConfig,
+        origin: crate::attach::AttachOrigin,
     ) -> Result<Vec<crate::consult::ConsultAttachment>, McpError> {
-        use crate::attach::{check_attachment_bounds, DEFAULT_MAX_ATTACHMENTS};
+        use crate::attach::{check_attachment_bounds, AttachOrigin, DEFAULT_MAX_ATTACHMENTS};
+        use crate::consult::ConsultAttachment;
         check_attachment_bounds(
             attach.len(),
             0,
@@ -753,7 +767,11 @@ impl Resolver {
         .map_err(|e| McpError::invalid_params(format!("{e:#}"), None))?;
         let mut worker: Option<crate::sandbox::KaishWorker> = None;
         let mut remaining = budget as u64;
-        let mut out = Vec::with_capacity(attach.len());
+        // One slot per attachment, in caller order. An operator file outside the root
+        // leaves its slot empty in the first pass and is filled in the second.
+        let mut out: Vec<Option<ConsultAttachment>> = Vec::with_capacity(attach.len());
+        // (slot, the path the operator typed, canonical path, size from metadata)
+        let mut outside_root: Vec<(usize, &String, PathBuf, u64)> = Vec::new();
         for p in attach {
             let raw = PathBuf::from(p);
             // A relative path reads from the project root (where the model's shell starts).
@@ -782,6 +800,10 @@ impl Resolver {
             }
             let display_path = if let Ok(rel) = canon.strip_prefix(root) {
                 rel.display().to_string()
+            } else if origin == AttachOrigin::Operator {
+                outside_root.push((out.len(), p, canon, meta.len()));
+                out.push(None);
+                continue;
             } else {
                 return Err(McpError::invalid_params(
                     format!(
@@ -799,25 +821,17 @@ impl Resolver {
             // `std::fs`, NOT through the kaish VFS — a bounded exception that only routes
             // (the 16 bytes feed `sniff_mime` to a bool and are dropped). Anything INLINED
             // below is read through the VFS and re-sniffed from full bytes.
-            let prefix_is_image = {
-                use std::io::Read;
-                let mut buf = [0u8; 16];
-                let n = std::fs::File::open(&canon)
-                    .and_then(|mut f| f.read(&mut buf))
-                    .unwrap_or(0);
-                crate::view_image::sniff_mime(&buf[..n]).is_some()
-            };
-            if prefix_is_image {
-                out.push(crate::consult::ConsultAttachment::Image { path: display_path });
+            if prefix_is_image(&canon) {
+                out.push(Some(ConsultAttachment::Image { path: display_path }));
                 continue;
             }
             // Text past the remaining inline budget is demoted, not refused: this model
             // CAN read the file itself, and the prompt orders it to — whole, paged.
             if meta.len() > remaining {
-                out.push(crate::consult::ConsultAttachment::TextOversize {
+                out.push(Some(ConsultAttachment::TextOversize {
                     path: display_path,
                     size: meta.len(),
-                });
+                }));
                 continue;
             }
             // Within budget: inline. The read is VFS-mounted — these bytes enter context.
@@ -849,38 +863,83 @@ impl Resolver {
                 })?;
             // Re-sniff from the (capped) bytes — authoritative for anything inlined.
             if crate::view_image::sniff_mime(&bytes).is_some() {
-                out.push(crate::consult::ConsultAttachment::Image { path: display_path });
+                out.push(Some(ConsultAttachment::Image { path: display_path }));
                 continue;
             }
             if bytes.len() as u64 > remaining {
-                out.push(crate::consult::ConsultAttachment::TextOversize {
+                out.push(Some(ConsultAttachment::TextOversize {
                     path: display_path,
                     size: bytes.len() as u64,
-                });
+                }));
                 continue;
             }
-            match std::str::from_utf8(&bytes) {
-                Ok(text) => {
-                    remaining -= bytes.len() as u64;
-                    out.push(crate::consult::ConsultAttachment::Text {
-                        path: display_path,
-                        body: text.to_string(),
-                    });
-                }
-                Err(_) => {
-                    return Err(McpError::invalid_params(
-                        format!(
-                            "attached file {display_path} is neither valid UTF-8 text nor a \
-                             recognized image (png/jpeg/gif/webp) — kaibo won't inline binary, \
-                             and the model's shell can't read it either. Convert it first, or \
-                             paste the relevant text into `context`."
-                        ),
-                        None,
-                    ));
-                }
-            }
+            let text = consult_attachment_text(&bytes, &display_path)?;
+            remaining -= bytes.len() as u64;
+            out.push(Some(ConsultAttachment::Text {
+                path: display_path,
+                body: text,
+            }));
         }
-        Ok(out)
+        // Second pass: operator files outside the root, checked against what the in-root
+        // files left of the budget. Inline or refuse; there is no shell path to fall to.
+        for (slot, typed, canon, size) in outside_root {
+            if prefix_is_image(&canon) {
+                return Err(McpError::invalid_params(
+                    operator_image_outside_root_text(typed, root),
+                    None,
+                ));
+            }
+            if size > remaining {
+                return Err(McpError::invalid_params(
+                    operator_over_budget_text(typed, size, budget, remaining, root),
+                    None,
+                ));
+            }
+            let parent = super::containment::operator_file_parent(&canon)?;
+            // A one-off worker for this file alone, dropped when the read returns.
+            let one_off = crate::sandbox::KaishWorker::spawn_with(&parent, sandbox.clone())
+                .map_err(|e| {
+                    McpError::internal_error(
+                        format!("attachment reader for {}: {e:#}", parent.display()),
+                        None,
+                    )
+                })?;
+            // One byte past `remaining`, so a file that grew after the stat is refused by
+            // length below instead of read whole.
+            let bytes = one_off
+                .read_file_capped(canon.clone(), remaining + 1)
+                .await
+                .map_err(|e| {
+                    McpError::invalid_params(
+                        format!("attached file {} could not be read: {e:#}", canon.display()),
+                        None,
+                    )
+                })?;
+            if crate::view_image::sniff_mime(&bytes).is_some() {
+                return Err(McpError::invalid_params(
+                    operator_image_outside_root_text(typed, root),
+                    None,
+                ));
+            }
+            if bytes.len() as u64 > remaining {
+                return Err(McpError::invalid_params(
+                    operator_over_budget_text(typed, bytes.len() as u64, budget, remaining, root),
+                    None,
+                ));
+            }
+            let text = consult_attachment_text(&bytes, typed)?;
+            remaining -= bytes.len() as u64;
+            // Labeled with the path the operator typed: the model cites it but cannot
+            // open it, and the canonical path would only name a directory it cannot see.
+            out[slot] = Some(ConsultAttachment::Text {
+                path: typed.clone(),
+                body: text,
+            });
+        }
+        Ok(out
+            .into_iter()
+            .map(|a| a.expect("every slot is filled by one of the two passes"))
+            .collect())
     }
 
     /// Resolve attachments for `deliberate`'s dossier survey: read-WHOLE directives, never inlined bytes — budget 0, so no file is read
@@ -892,8 +951,16 @@ impl Resolver {
         root: &Path,
         attach: &[String],
     ) -> Result<Vec<crate::consult::ConsultAttachment>, McpError> {
-        let attachments =
-            Self::resolve_consult_attachments(root, attach, 0, &self.config.sandbox).await?;
+        // `deliberate` reads every attachment through the explorer's shell (budget 0), so
+        // a file outside the root has no way in: CLI and MCP alike keep the boundary.
+        let attachments = Self::resolve_consult_attachments(
+            root,
+            attach,
+            0,
+            &self.config.sandbox,
+            crate::attach::AttachOrigin::Caller,
+        )
+        .await?;
         if let Some(img) = attachments.iter().find(|a| a.is_image()) {
             return Err(McpError::invalid_params(
                 format!(
@@ -1004,6 +1071,76 @@ fn synthless_cast_refusal(cast: &Cast, tool: &str) -> String {
          `kaibo://config` (on the command line, `kaibo config`) lists every cast with \
          its slots.",
         name = cast.name,
+    )
+}
+
+/// Whether a file's first 16 bytes sniff as an image. Read with `std::fs`, not the kaish
+/// VFS: a bounded exception that only routes (the bytes feed `sniff_mime` to a bool and
+/// are dropped). Anything inlined is read through the VFS and re-sniffed from its bytes.
+fn prefix_is_image(canon: &Path) -> bool {
+    use std::io::Read;
+    let mut buf = [0u8; 16];
+    let n = std::fs::File::open(canon)
+        .and_then(|mut f| f.read(&mut buf))
+        .unwrap_or(0);
+    crate::view_image::sniff_mime(&buf[..n]).is_some()
+}
+
+/// A consult attachment's bytes as UTF-8, or the refusal for a binary that is not an
+/// image.
+fn consult_attachment_text(bytes: &[u8], display_path: &str) -> Result<String, McpError> {
+    std::str::from_utf8(bytes).map(str::to_string).map_err(|_| {
+        McpError::invalid_params(
+            format!(
+                "attached file {display_path} is neither valid UTF-8 text nor a \
+                     recognized image (png/jpeg/gif/webp) — kaibo won't inline binary, \
+                     and the model's shell can't read it either. Convert it first, or \
+                     paste the relevant text into `context`."
+            ),
+            None,
+        )
+    })
+}
+
+/// The refusal for an operator-named consult file outside the root that does not fit
+/// what is left of the inline budget. Names the size, the budget, and the two fixes.
+fn operator_over_budget_text(
+    typed: &str,
+    size: u64,
+    budget: usize,
+    remaining: u64,
+    root: &Path,
+) -> String {
+    let used = budget as u64 - remaining;
+    let counted = if used > 0 {
+        format!(
+            ", and the attachments inside the project root already use {used} bytes of it, \
+             leaving {remaining}"
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "attached file {typed} is {size} bytes, and it is outside the project root {root}. \
+         consult inlines a file outside the root only when it fits the inline budget, which \
+         is {budget} bytes for the whole call{counted}. It cannot be read through the \
+         model's shell instead, because that shell mounts only the project root. Raise \
+         `[defaults] inline_attach_budget` in config.toml (or KAIBO_INLINE_ATTACH_BUDGET) to \
+         at least {need} bytes, or move the file under {root}.",
+        root = root.display(),
+        need = used.saturating_add(size),
+    )
+}
+
+/// The refusal for an operator-named consult image outside the root: consult opens
+/// images with `view_image` through the model's shell, which mounts only the root.
+fn operator_image_outside_root_text(typed: &str, root: &Path) -> String {
+    format!(
+        "attached file {typed} is an image outside the project root {root}. consult never \
+         inlines an image; the model opens it with `view_image`, which reads only inside the \
+         project root. Move the image under {root}, or attach it to `kaibo oneshot`, which \
+         sends an image from any directory.",
+        root = root.display(),
     )
 }
 

@@ -12,9 +12,10 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
 
-use kaibo::attach::Attachment;
+use kaibo::attach::{AttachOrigin, Attachment};
 use kaibo::config::{Cast, Config, Lane, ModelRole, ModelSlot};
-use kaibo::server::{BatchSubmitInput, KaiboHandler};
+use kaibo::consult::ConsultAttachment;
+use kaibo::server::{BatchSubmitInput, KaiboHandler, Resolver};
 use rmcp::handler::server::wrapper::Parameters;
 use tempfile::tempdir;
 
@@ -207,6 +208,260 @@ async fn too_many_attachments_is_refused() {
     assert!(
         format!("{err:?}").contains("too many attachments"),
         "refusal names the count cap, got: {err:?}"
+    );
+}
+
+// --- operator attachments: a CLI `--attach` outside the allowed set -------------
+
+/// The inline budget `consult` resolves against in these tests: small, so a fixture can
+/// sit just past it without a 256 KiB file.
+const BUDGET: usize = 64;
+
+/// The CLI tags `--attach` as [`AttachOrigin::Operator`]: a file outside the allowed set
+/// is read anyway, through a one-off worker rooted at the file's parent. The read going
+/// through the VFS is what proves the worker's root: a worker rooted at the allowed tree
+/// could not see the file, so the body comes back only if the parent was mounted.
+#[tokio::test]
+async fn operator_attachment_outside_allowed_set_reads_through_its_parent() {
+    let allowed = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let diff = outside.path().join("change.diff");
+    fs::write(&diff, "--- a\n+++ b\n+operator-named-body\n").unwrap();
+    let handler = handler_rooted_at(allowed.path());
+
+    let atts = handler
+        .resolver()
+        .resolve_attachments(
+            &[diff.to_string_lossy().to_string()],
+            AttachOrigin::Operator,
+        )
+        .await
+        .expect("an operator-named file outside the allowed set must read");
+    match &atts[0] {
+        Attachment::Text { path, body } => {
+            assert!(body.contains("operator-named-body"), "body read: {body}");
+            assert_eq!(path, &diff.to_string_lossy(), "labeled with the typed path");
+        }
+        other => panic!("expected Text, got {other:?}"),
+    }
+}
+
+/// The same file named by an MCP caller is still refused: only the operator tag reads
+/// outside the allowed set, and the MCP shim always passes `Caller`.
+#[tokio::test]
+async fn caller_attachment_outside_allowed_set_is_still_refused() {
+    let allowed = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let diff = outside.path().join("change.diff");
+    fs::write(&diff, "+body\n").unwrap();
+    let handler = handler_rooted_at(allowed.path());
+    let named = [diff.to_string_lossy().to_string()];
+
+    for err in [
+        handler
+            .resolve_attachments(&named)
+            .await
+            .expect_err("the MCP shim keeps the allowed set"),
+        handler
+            .resolver()
+            .resolve_attachments(&named, AttachOrigin::Caller)
+            .await
+            .expect_err("a Caller-tagged path keeps the allowed set"),
+    ] {
+        assert!(
+            format!("{err:?}").contains("outside the allowed set"),
+            "refusal names the boundary, got: {err:?}"
+        );
+    }
+}
+
+/// The operator tag skips only the containment check. A directory, a missing path and a
+/// binary outside the allowed set are refused exactly as inside it.
+#[tokio::test]
+async fn operator_attachment_keeps_the_file_checks() {
+    let allowed = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let dir = outside.path().join("sub");
+    fs::create_dir(&dir).unwrap();
+    let bin = outside.path().join("mystery.bin");
+    fs::write(&bin, [0x00, 0xFF, 0xFE, 0xFD]).unwrap();
+    let handler = handler_rooted_at(allowed.path());
+    let resolver = handler.resolver();
+
+    for (path, expect) in [
+        (dir.clone(), "not a regular file"),
+        (outside.path().join("missing.diff"), "could not be resolved"),
+        (bin.clone(), "neither valid UTF-8"),
+    ] {
+        let err = resolver
+            .resolve_attachments(
+                &[path.to_string_lossy().to_string()],
+                AttachOrigin::Operator,
+            )
+            .await
+            .expect_err("the file checks still apply to an operator path");
+        assert!(
+            format!("{err:?}").contains(expect),
+            "{}: expected {expect:?}, got: {err:?}",
+            path.display()
+        );
+    }
+}
+
+/// `consult` resolution for an operator file outside the project root that fits the
+/// inline budget: inlined as text, labeled with the typed path.
+#[tokio::test]
+async fn consult_operator_attachment_outside_root_inlines_within_budget() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let diff = outside.path().join("change.diff");
+    fs::write(&diff, "+fits\n").unwrap();
+    let typed = diff.to_string_lossy().to_string();
+
+    let atts = Resolver::resolve_consult_attachments(
+        root.path(),
+        std::slice::from_ref(&typed),
+        BUDGET,
+        &Config::builtin().sandbox,
+        AttachOrigin::Operator,
+    )
+    .await
+    .expect("an operator file within budget must inline");
+    match atts.as_slice() {
+        [ConsultAttachment::Text { path, body }] => {
+            assert_eq!(path, &typed, "labeled with the typed path");
+            assert_eq!(body, "+fits\n");
+        }
+        other => panic!("expected one Text, got {other:?}"),
+    }
+}
+
+/// An operator file outside the root one byte over the budget is refused loudly, never
+/// demoted to a read-it-whole directive: the model's shell mounts only the root. The
+/// refusal names the size, the budget, both knobs, and moving the file under the root.
+#[tokio::test]
+async fn consult_operator_attachment_outside_root_just_over_budget_is_refused() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let diff = outside.path().join("change.diff");
+    fs::write(&diff, "x".repeat(BUDGET + 1)).unwrap();
+
+    let err = Resolver::resolve_consult_attachments(
+        root.path(),
+        &[diff.to_string_lossy().to_string()],
+        BUDGET,
+        &Config::builtin().sandbox,
+        AttachOrigin::Operator,
+    )
+    .await
+    .expect_err("an operator file over the budget must be refused, not demoted");
+    let msg = format!("{err:?}");
+    for needle in [
+        format!("{} bytes", BUDGET + 1),
+        format!("{BUDGET} bytes"),
+        "inline_attach_budget".to_string(),
+        "KAIBO_INLINE_ATTACH_BUDGET".to_string(),
+        "move the file under".to_string(),
+    ] {
+        assert!(msg.contains(&needle), "{needle:?} missing from: {msg}");
+    }
+}
+
+/// The budget is cumulative across a call's attachments, and the out-of-root check runs
+/// after the in-root files are counted, whatever order they were named in. Here the
+/// out-of-root file fits the budget alone but not beside the in-root one, so it is
+/// refused even though it was named first.
+#[tokio::test]
+async fn consult_operator_budget_check_runs_after_in_root_files_are_counted() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let inside = root.path().join("notes.md");
+    fs::write(&inside, "i".repeat(40)).unwrap();
+    let diff = outside.path().join("change.diff");
+    fs::write(&diff, "o".repeat(40)).unwrap();
+    let sandbox = Config::builtin().sandbox;
+    let named = [
+        diff.to_string_lossy().to_string(),
+        inside.to_string_lossy().to_string(),
+    ];
+
+    let err = Resolver::resolve_consult_attachments(
+        root.path(),
+        &named,
+        BUDGET,
+        &sandbox,
+        AttachOrigin::Operator,
+    )
+    .await
+    .expect_err("40 + 40 bytes is over a 64-byte budget");
+    let msg = format!("{err:?}");
+    assert!(
+        msg.contains("already use 40 bytes") && msg.contains("leaving 24"),
+        "the refusal counts the in-root file: {msg}"
+    );
+
+    // With room for both, both inline, and the caller's order is kept.
+    let atts = Resolver::resolve_consult_attachments(
+        root.path(),
+        &named,
+        80,
+        &sandbox,
+        AttachOrigin::Operator,
+    )
+    .await
+    .expect("80 bytes holds both");
+    let paths: Vec<&str> = atts.iter().map(|a| a.path()).collect();
+    assert_eq!(paths, vec![named[0].as_str(), "notes.md"]);
+    assert!(atts
+        .iter()
+        .all(|a| matches!(a, ConsultAttachment::Text { .. })));
+}
+
+/// An operator image outside the root is refused: consult never inlines an image, and
+/// `view_image` reads only inside the root.
+#[tokio::test]
+async fn consult_operator_image_outside_root_is_refused() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let png = outside.path().join("shot.png");
+    fs::write(&png, fake_png()).unwrap();
+
+    let err = Resolver::resolve_consult_attachments(
+        root.path(),
+        &[png.to_string_lossy().to_string()],
+        BUDGET,
+        &Config::builtin().sandbox,
+        AttachOrigin::Operator,
+    )
+    .await
+    .expect_err("an image outside the root has no way to the model");
+    assert!(
+        format!("{err:?}").contains("is an image outside the project root"),
+        "got: {err:?}"
+    );
+}
+
+/// An MCP caller's consult attachment outside the root keeps today's refusal, even one
+/// small enough to inline.
+#[tokio::test]
+async fn consult_caller_attachment_outside_root_is_still_refused() {
+    let root = tempdir().unwrap();
+    let outside = tempdir().unwrap();
+    let diff = outside.path().join("change.diff");
+    fs::write(&diff, "+fits\n").unwrap();
+
+    let err = Resolver::resolve_consult_attachments(
+        root.path(),
+        &[diff.to_string_lossy().to_string()],
+        BUDGET,
+        &Config::builtin().sandbox,
+        AttachOrigin::Caller,
+    )
+    .await
+    .expect_err("a caller file outside the root must be refused");
+    assert!(
+        format!("{err:?}").contains("resolves outside the project root"),
+        "got: {err:?}"
     );
 }
 

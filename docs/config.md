@@ -545,6 +545,11 @@ attachments into the driver prompt, consumed greedily in caller order. A text at
 past the remaining budget is *demoted*: named in the prompt with a read-it-whole
 directive instead of its bytes. Demotion is loud; nothing is dropped.
 
+A `kaibo consult --attach` text file outside the project root has no directive to fall
+back on, since the model's shell mounts only the root. It is inlined when it fits what
+the in-root attachments leave of the budget, and refused otherwise. An MCP caller's
+`attach` must stay inside the root.
+
 `0` inlines nothing, turning every text attachment into a directive. That is the escape
 hatch for a small-context cast, such as a 4K-context local model that chokes on inlined
 bytes a hosted model absorbs without trouble.
