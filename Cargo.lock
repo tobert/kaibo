@@ -1907,9 +1907,9 @@ dependencies = [
 
 [[package]]
 name = "kaish-glob"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c4de7741a64b0bfe024da75dc96a266ec3ed96d77b71909e60a7398a361f014c"
+checksum = "fd3bcd861557c863d01609e84eff916961c1869bf65957ebfd6e9773522966fd"
 dependencies = [
  "async-trait",
  "ignore",
@@ -1919,18 +1919,18 @@ dependencies = [
 
 [[package]]
 name = "kaish-help"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1429361a3b89083e8dce6fbc4e41ae8492511ddb29fc3cd20f6f9b3e4fab0dbf"
+checksum = "eab776e48814b3dcdaf93ffda30d66f289e6a1a9aba1d911716414e249900bcd"
 dependencies = [
  "kaish-types",
 ]
 
 [[package]]
 name = "kaish-kernel"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0c91e7a2bc098b323fe38b190649088819d00ef00162167b07e9f641c069ee50"
+checksum = "6148ab2036121623ffa2cef4552ba700731ec027792cb811433c71bc996d72a3"
 dependencies = [
  "anyhow",
  "ariadne",
@@ -1980,9 +1980,9 @@ dependencies = [
 
 [[package]]
 name = "kaish-tool-api"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "db49c9906995307ac5b073082b3c8804f41b8d55e8b3be7e5c89c77873258e9f"
+checksum = "63dd823b05ac019a700c20beb851ec38705ee77558e4499f1299efd9261f174c"
 dependencies = [
  "async-trait",
  "clap",
@@ -1991,9 +1991,9 @@ dependencies = [
 
 [[package]]
 name = "kaish-types"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d06b0e13f0c3f7f6edc8e66f095d3cbfd382d6283bd898fd77e8ad801ebc3e0b"
+checksum = "bfbec50032919b80f553c66028401b533c03f46f69bf6dd25caf610a2517498f"
 dependencies = [
  "base64 0.22.1",
  "serde",
@@ -2005,9 +2005,9 @@ dependencies = [
 
 [[package]]
 name = "kaish-vfs"
-version = "0.19.0"
+version = "0.20.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "317f38604ab4ff1aed038d9cf6a1c62d4f48fd34a80741438ffb0551ce59f9d7"
+checksum = "82e9b61cb83e2b46cd58f76695e17e32d1aee85c59e99794e012e209059e7148"
 dependencies = [
  "async-trait",
  "getrandom 0.3.4",

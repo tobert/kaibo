@@ -15,6 +15,13 @@ record. Each later release appends a new section at the top.
 
 ## [Unreleased]
 
+### Changed
+- Moves to kaish 0.20.0, which adds no builtins; the read-only mount, the `/` scratch, and the external-command gate are unchanged.
+- Bare `echo` and `echo ""` print a newline, as GNU does; `echo -n` still prints none.
+- `sort -k` refuses the `M`, `h`, `d`, `i`, and `R` modifiers with exit 2; it used to sort as text and exit 0.
+- `awk` reads every file operand and refuses `ENVIRON`, `ARGV`, `ARGC`, `SUBSEP`, `CONVFMT`, and `OFMT` by name.
+- `2>&1`, `1>&2`, and `&>` keep the order the command wrote its output.
+
 ### Added
 - `kaibo decide --ask`, `--choice`, and `--score` build questions from flags, `--print-questions` prints the `--questions` JSON they expand to, and `state` is optional with `--attach`.
 - `kaibo decide` asks typed questions about a state from the command line, with `--attach` and `--image-resolution`; exit codes match `oneshot`.
