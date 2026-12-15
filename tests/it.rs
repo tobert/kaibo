@@ -11,6 +11,7 @@
 //! provider. Otherwise it belongs here.
 
 mod attach;
+mod attach_cli;
 mod bfl_live;
 mod bfl_transport;
 mod cast_param;

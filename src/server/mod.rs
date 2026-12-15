@@ -5812,6 +5812,28 @@ mod tests {
         );
     }
 
+    /// `deliberate --attach` keeps the boundary on the CLI too, and the tag is what holds it.
+    /// An empty file outside the root is the case the byte budget alone would let through
+    /// (budget 0 refuses every non-empty file, but 0 bytes fit), so only the `Caller` origin
+    /// refuses it. Flip `resolve_sweep_attachments` to `Operator` and this fails.
+    #[tokio::test]
+    async fn deliberate_refuses_a_file_outside_the_root_even_when_it_is_empty() {
+        let root = tempfile::tempdir().unwrap();
+        let root_canon = std::fs::canonicalize(root.path()).unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        let far = std::fs::canonicalize(outside.path()).unwrap().join("empty.txt");
+        std::fs::write(&far, "").unwrap();
+        let err = handler()
+            .resolve_sweep_attachments(&root_canon, &[far.display().to_string()])
+            .await
+            .expect_err("a file outside the root is refused for deliberate");
+        assert!(
+            err.message.contains("outside the project root"),
+            "the refusal names the boundary: {}",
+            err.message
+        );
+    }
+
     /// `deliberate` refuses an image attachment on every cast, and says why: its survey
     /// reads through the shell, which has no image tool. The reason must not blame the
     /// cast's models — the built-in `deepseek` explorer is itself sighted — and the
